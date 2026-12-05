@@ -81,6 +81,8 @@ pub struct Page {
     solid_invalid: bool,
     backdrop_edit: Option<String>,
     error: Option<(tr::Key, String)>,
+    // The colour still being written; a newer choice clears it so a late SolidReady can't override that choice.
+    solid_pending: Option<[u8; 3]>,
 }
 
 pub const PALETTE: &[[u8; 3]] = &[[0x1d, 0x24, 0x33], [0x12, 0x14, 0x18], [0x3a, 0x3d, 0x44], [0xe9, 0xe5, 0xdc]];
@@ -151,8 +153,14 @@ impl Pane for Page {
                     return self.load(config);
                 }
             }
-            Msg::Pick(path) => config.set_wallpaper(Some(&path)),
-            Msg::UseBuiltin => config.set_wallpaper(None),
+            Msg::Pick(path) => {
+                self.solid_pending = None;
+                config.set_wallpaper(Some(&path));
+            }
+            Msg::UseBuiltin => {
+                self.solid_pending = None;
+                config.set_wallpaper(None);
+            }
             Msg::SetFit(fit) => config.set_wallpaper_fit(fit),
             Msg::CustomPath(path) => {
                 self.custom_path = path;
@@ -167,6 +175,7 @@ impl Pane for Page {
             }
             Msg::CustomChecked(found) => {
                 if let Some(expanded) = found {
+                    self.solid_pending = None;
                     config.set_wallpaper(Some(&expanded));
                     self.custom_path.clear();
                     if !self.has(&expanded) {
@@ -184,7 +193,7 @@ impl Pane for Page {
                 }
             }
             Msg::CustomThumbnail(None) => {}
-            Msg::Solid(rgb) => return Self::apply_solid(rgb),
+            Msg::Solid(rgb) => return self.apply_solid(rgb),
             Msg::SolidHex(text) => {
                 self.solid_hex = text;
                 self.solid_invalid = false;
@@ -192,17 +201,20 @@ impl Pane for Page {
             Msg::ApplySolidHex => match wallpaper::parse_hex(&self.solid_hex) {
                 Some(rgb) => {
                     self.solid_hex.clear();
-                    return Self::apply_solid(rgb);
+                    return self.apply_solid(rgb);
                 }
                 None => self.solid_invalid = true,
             },
+            Msg::SolidReady(rgb, _) if self.solid_pending != Some(rgb) => {}
             Msg::SolidReady(rgb, Ok(path)) => {
+                self.solid_pending = None;
                 self.error = None;
                 self.backdrop_edit = None;
                 config.set_wallpaper(Some(&path));
                 config.set_str("general", "background", &wallpaper::hex(rgb));
             }
             Msg::SolidReady(_, Err(err)) => {
+                self.solid_pending = None;
                 self.error = Some((tr::Key::SolidFailed, err));
             }
             Msg::Backdrop(rgb) => {
@@ -267,7 +279,8 @@ impl Page {
         })
     }
 
-    fn apply_solid(rgb: [u8; 3]) -> Task<Msg> {
+    fn apply_solid(&mut self, rgb: [u8; 3]) -> Task<Msg> {
+        self.solid_pending = Some(rgb);
         Task::perform(blocking(move || wallpaper::write_solid(rgb)), move |path| {
             Msg::SolidReady(rgb, path.unwrap_or_else(|| Err(String::from("cancelled"))))
         })

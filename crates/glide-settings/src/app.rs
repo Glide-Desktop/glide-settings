@@ -14,7 +14,7 @@ use crate::panels::{
 use crate::services::config::ConfigFault;
 use crate::services::config::ConfigStore;
 use crate::services::ipc::{self, IpcEvent, ReloadError};
-use crate::services::run::blocking;
+use crate::services::run::{Generation, blocking};
 use crate::services::system;
 use crate::sidebar;
 use crate::theme::{self, ThemeState};
@@ -39,6 +39,7 @@ macro_rules! declare_pages {
             Ipc(IpcEvent),
             Tick,
             Clock,
+            ConfigFetched(u64, Option<Result<toml_edit::DocumentMut, String>>),
             DismissNotice,
             $($variant($module::Msg),)*
         }
@@ -135,6 +136,7 @@ pub struct App {
     netbird: bool,
     width: f32,
     focused: bool,
+    config_generation: Generation,
 }
 
 pub const COMPACT_BELOW: f32 = 940.0;
@@ -190,6 +192,7 @@ impl App {
             netbird: false,
             width: 1000.0,
             focused: true,
+            config_generation: Generation::default(),
         }
     }
 
@@ -396,7 +399,10 @@ impl App {
         }
         match self.config.save_dirty() {
             Ok(false) => task,
-            Ok(true) => Task::batch([task, Task::perform(blocking(ipc::reload), Message::Reloaded)]),
+            Ok(true) => {
+                self.config_generation.bump();
+                Task::batch([task, Task::perform(blocking(ipc::reload), Message::Reloaded)])
+            }
             Err(err) => {
                 self.notice = Some(Notice { text: format!("{}: {err}", K::SaveFailed.text(self.lang)), error: true });
                 self.config.discard_unsaved();
@@ -410,6 +416,7 @@ impl App {
         match message {
             Message::Home(home::Msg::Undo(change)) => match self.config.undo_history(&change) {
                 Ok(true) => {
+                    self.config_generation.bump();
                     self.apply_edited_look();
                     Task::perform(blocking(ipc::reload), Message::Reloaded)
                 }
@@ -484,7 +491,14 @@ impl App {
                 Task::batch(self.shown_panels().into_iter().map(|panel| self.tick_page(panel)).collect::<Vec<_>>())
             }
             Message::Clock => {
-                let changed = self.config.refresh_if_changed();
+                let Some(fetch) = self.config.fetch() else { return Task::none() };
+                let generation = self.config_generation.current();
+                Task::perform(blocking(fetch), move |fresh| Message::ConfigFetched(generation, fresh))
+            }
+            // A read that started before our own save would roll the page back to the old values.
+            Message::ConfigFetched(generation, _) if !self.config_generation.is_current(generation) => Task::none(),
+            Message::ConfigFetched(_, fresh) => {
+                let changed = fresh.is_some_and(|fresh| self.config.apply_fresh(fresh));
                 if changed { self.broadcast(PageEvent::Reloaded) } else { Task::none() }
             }
             Message::DismissNotice => {

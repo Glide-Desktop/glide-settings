@@ -305,9 +305,10 @@ fn take_clock(text: &str) -> Option<(i32, &str)> {
         return None;
     }
     let mut parts = body[..end].split(':');
-    let hours: i32 = parts.next()?.parse().ok()?;
-    let minutes: i32 = parts.next().map_or(Some(0), |part| part.parse().ok())?;
-    let seconds: i32 = parts.next().map_or(Some(0), |part| part.parse().ok())?;
+    // u8 parts keep a malformed TZ string like "UTC99999999" from overflowing the i32 below.
+    let hours = i32::from(parts.next()?.parse::<u8>().ok()?);
+    let minutes = i32::from(parts.next().map_or(Some(0), |part| part.parse::<u8>().ok())?);
+    let seconds = i32::from(parts.next().map_or(Some(0), |part| part.parse::<u8>().ok())?);
     let value = hours * 3600 + minutes * 60 + seconds;
     Some((if negative { -value } else { value }, &body[end..]))
 }

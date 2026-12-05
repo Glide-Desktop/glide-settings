@@ -202,7 +202,7 @@ fn grouping(value: Option<&String>) -> Vec<u8> {
 #[must_use]
 pub fn first_weekday(base_date: &str, first: &str) -> u8 {
     let base = base_date.trim();
-    let base_weekday = (base.len() == 8)
+    let base_weekday = (base.len() == 8 && base.is_ascii())
         .then(|| {
             let year: i64 = base[..4].parse().ok()?;
             let month: u8 = base[4..6].parse().ok()?;

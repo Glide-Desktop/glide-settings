@@ -251,6 +251,7 @@ pub struct Page {
     snapshot: Option<Snapshot>,
     sheet: Option<Sheet>,
     generation: u64,
+    camera: Option<String>,
     pending: Option<(PamService, bool)>,
     confirm_delete: bool,
     error: Option<String>,
@@ -506,6 +507,9 @@ impl Pane for Page {
     }
 
     fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
+        if matches!(msg, Msg::OpenEnroll | Msg::BeginCapture | Msg::OpenTest) {
+            self.camera = config.get_str("facekey", "camera").map(str::to_string);
+        }
         match msg {
             Msg::Loaded(snapshot) => self.snapshot = Some(*snapshot),
             Msg::OpenEnroll => {
@@ -556,7 +560,7 @@ impl Pane for Page {
 
     fn subscription(&self) -> Subscription<Msg> {
         let Some((run, generation)) = self.session() else { return Subscription::none() };
-        let camera = None;
+        let camera = self.camera.clone();
         Subscription::run_with(Session { run, camera, generation }, service::stream).map(Msg::Update)
     }
 

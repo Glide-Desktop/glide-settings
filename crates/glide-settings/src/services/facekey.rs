@@ -144,6 +144,8 @@ fn pump(session: &Session, sender: &mut Sender<Update>) -> bool {
             && sender.try_send(update).is_err()
             && sender.is_closed()
         {
+            // The page left the session: free the camera instead of waiting for facekey to time out.
+            let _ = child.kill();
             break;
         }
     }

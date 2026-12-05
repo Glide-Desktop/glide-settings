@@ -184,6 +184,7 @@ fn locale_keywords_become_formats_and_previews() {
     assert_eq!(locale::format_number(-1234.5, 1, &uk), "-1\u{a0}234,5");
     assert_eq!(locale::format_money(1234.5, &uk), "1\u{a0}234,50\u{a0}₴");
     assert_eq!(locale::first_weekday("19971130", "2"), 1);
+    assert_eq!(locale::first_weekday("199é113", "2"), 1, "non-ASCII base dates fall back instead of panicking");
 }
 
 #[test]

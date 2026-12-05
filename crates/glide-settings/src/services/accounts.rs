@@ -226,7 +226,7 @@ pub fn read() -> UsersState {
         .collect();
     let user = me.as_ref().map(|me| me.user_name.clone()).or_else(|| std::env::var("USER").ok()).unwrap_or_default();
     let linger = (!user.is_empty())
-        .then(|| run::output("loginctl", &["show-user", &user, "-p", "Linger", "--value"]))
+        .then(|| run::output("loginctl", &["show-user", "-p", "Linger", "--value", "--", &user]))
         .flatten()
         .map(|text| text.trim() == "yes");
     let groups = run::output("id", &["-Gn"])
@@ -444,9 +444,9 @@ pub fn set_icon(path: &str, file: &str) -> Result<String, String> {
 
 pub(crate) fn set_linger(user: &str, on: bool) -> Result<String, String> {
     let verb = if on { "enable-linger" } else { "disable-linger" };
-    run::status("loginctl", &[verb, user])
+    run::status("loginctl", &[verb, "--", user])
 }
 
 pub(crate) fn terminate_session(id: &str) -> Result<String, String> {
-    run::status("loginctl", &["terminate-session", id])
+    run::status("loginctl", &["terminate-session", "--", id])
 }

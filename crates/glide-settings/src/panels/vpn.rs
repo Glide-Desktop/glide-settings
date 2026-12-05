@@ -88,7 +88,7 @@ use tr::Key as T;
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, VpnState),
-    DetailsLoaded(String, VpnDetails),
+    DetailsLoaded(u64, String, VpnDetails),
     Expand(String),
     Connect(String),
     Disconnect(String),
@@ -139,6 +139,7 @@ pub struct Page {
     notice: Option<String>,
     expanded: Option<String>,
     details: Option<VpnDetails>,
+    details_generation: Generation,
     name: String,
     confirm_delete: Option<String>,
     path: String,
@@ -190,9 +191,10 @@ impl Page {
             return Task::none();
         };
         let key = uuid.clone();
+        let generation = self.details_generation.current();
         let device = self.state.find(&uuid).filter(|vpn| vpn.active).map(|vpn| vpn.device.clone()).unwrap_or_default();
         Task::perform(blocking(move || vpn::read_details(&uuid, &device)), move |details| {
-            Msg::DetailsLoaded(key, details.unwrap_or_default())
+            Msg::DetailsLoaded(generation, key, details.unwrap_or_default())
         })
     }
 
@@ -260,8 +262,8 @@ impl Page {
                     self.secrets = None;
                 }
             }
-            Msg::DetailsLoaded(uuid, details) => {
-                if self.expanded.as_deref() == Some(uuid.as_str()) {
+            Msg::DetailsLoaded(generation, uuid, details) => {
+                if self.details_generation.is_current(generation) && self.expanded.as_deref() == Some(uuid.as_str()) {
                     self.details = Some(details);
                 }
             }
@@ -332,6 +334,8 @@ impl Page {
                 if let Some(details) = self.details.as_mut() {
                     details.only_own_network = only;
                 }
+                // A details read already in flight predates this change and would flip the toggle back.
+                self.details_generation.bump();
                 return self.run(None, move || vpn::set_only_own_network(&uuid, only));
             }
             Msg::NameInput(name) => self.name = name,
@@ -430,6 +434,7 @@ impl Page {
             }
             Msg::Done(result) => {
                 self.jobs.finish(result);
+                self.details_generation.bump();
                 return Task::batch([self.refresh(), self.load_details()]);
             }
         }

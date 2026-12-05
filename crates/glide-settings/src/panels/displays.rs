@@ -352,6 +352,11 @@ impl Page {
                 if self.brightness.dirty {
                     return self.push_brightness();
                 }
+                // The settle refresh is skipped while a write is in flight; after a failed write the slider
+                // would otherwise keep showing a level the screen never took.
+                if self.error.is_some() {
+                    return self.refresh();
+                }
             }
         }
         Task::none()

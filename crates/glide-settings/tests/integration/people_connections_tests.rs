@@ -279,11 +279,12 @@ fn profile_settings_parse_metered_and_custom_dns() {
          802-11-wireless.hidden:yes\n\
          802-11-wireless-security.key-mgmt:sae\n\
          ipv4.method:auto\n\
-         ipv4.dns:1.1.1.1,9.9.9.9\n",
+         ipv4.dns:1.1.1.1,9.9.9.9\n\
+         ipv6.dns:2606\\:4700\\:\\:1111\n",
     );
     assert_eq!(settings.metered, network::Metered::Yes);
     assert!(!settings.autoconnect);
-    assert_eq!(settings.custom_dns, vec!["1.1.1.1", "9.9.9.9"]);
+    assert_eq!(settings.custom_dns, vec!["1.1.1.1", "9.9.9.9", "2606:4700::1111"], "saving IPv4 DNS keeps IPv6 DNS");
     assert_eq!(network::Metered::parse("unknown"), network::Metered::Auto);
     assert_eq!(network::Metered::Auto.key(), "unknown");
 }

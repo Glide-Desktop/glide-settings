@@ -336,16 +336,24 @@ impl ConfigStore {
     }
 
     pub fn refresh_if_changed(&mut self) -> bool {
-        let Some(backend) = self.backend.clone() else {
-            return false;
-        };
         if self.dirty {
             return false;
         }
-        let Ok(doc) = Self::fresh(&backend) else {
+        self.fetch().is_some_and(|fetch| self.apply_fresh(fetch()))
+    }
+
+    /// The backend read behind a refresh, so the app can run it off the UI thread.
+    #[must_use]
+    pub fn fetch(&self) -> Option<impl FnOnce() -> Result<DocumentMut, String> + Send + 'static + use<>> {
+        let backend = self.backend.clone()?;
+        Some(move || Self::fresh(&backend))
+    }
+
+    pub fn apply_fresh(&mut self, fresh: Result<DocumentMut, String>) -> bool {
+        let Ok(doc) = fresh else {
             return false;
         };
-        if self.error.is_none() && values_of(&doc) == self.saved {
+        if self.dirty || (self.error.is_none() && values_of(&doc) == self.saved) {
             return false;
         }
         self.reload(doc);

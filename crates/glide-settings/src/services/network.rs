@@ -341,7 +341,7 @@ pub fn parse_profile_settings(text: &str) -> ProfileSettings {
         match key {
             "connection.metered" => settings.metered = Metered::parse(value),
             "connection.autoconnect" => settings.autoconnect = value == "yes",
-            "ipv4.dns" => settings.custom_dns = list(value),
+            "ipv4.dns" | "ipv6.dns" => settings.custom_dns.extend(list(value)),
             _ => {}
         }
     }
@@ -355,7 +355,7 @@ pub(crate) fn read_details(device: &str, uuid: Option<&str>) -> Details {
         .map(|text| parse_device_show(&text))
         .unwrap_or_default();
     details.settings = uuid.and_then(|uuid| {
-        let fields = "connection.metered,connection.autoconnect,ipv4.dns";
+        let fields = "connection.metered,connection.autoconnect,ipv4.dns,ipv6.dns";
         run::output("nmcli", &["-t", "-f", fields, "connection", "show", "uuid", uuid])
             .map(|text| parse_profile_settings(&text))
     });

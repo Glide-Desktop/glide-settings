@@ -707,6 +707,11 @@ fn wallpaper_panel_writes_general_keys() {
     assert_eq!(app.config().get_str("general", "background"), Some("#102030"));
     let _ = app.update(Message::Wallpaper(Msg::BackdropHex("#A1b2C3".into())));
     assert_eq!(app.config().get_str("general", "background"), Some("#a1b2c3"));
+    let _ = app.update(Message::Wallpaper(Msg::Solid([9, 9, 9])));
+    let _ = app.update(Message::Wallpaper(Msg::Pick("/tmp/new.jpg".into())));
+    let _ = app.update(Message::Wallpaper(Msg::SolidReady([9, 9, 9], Ok("/tmp/solid-090909.png".into()))));
+    assert_eq!(app.config().get_str("general", "wallpaper"), Some("/tmp/new.jpg"), "a late solid colour loses to a newer pick");
+    let _ = app.update(Message::Wallpaper(Msg::Solid([1, 2, 3])));
     let _ = app.update(Message::Wallpaper(Msg::SolidReady([1, 2, 3], Ok("/tmp/solid-010203.png".into()))));
     assert_eq!(app.config().get_str("general", "wallpaper"), Some("/tmp/solid-010203.png"));
     assert_eq!(
