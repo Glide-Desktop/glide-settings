@@ -5,11 +5,12 @@ use glide_sdk::widget::text;
 use iced::widget::{Row as IcedRow, column, container, row};
 use iced::{Alignment, Color, Element, Fill, Length, Task};
 
-use super::common::gated;
+use super::common::{gated, switch_row};
 use super::{Ctx, Pane};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
 use crate::services::config::{ConfigStore, WallpaperFit};
+use crate::services::display;
 use crate::services::run::blocking;
 use crate::services::wallpaper::{self, Gallery, Thumbnail};
 use crate::theme::{self, Accent, ThemeState};
@@ -44,6 +45,15 @@ mod tr {
         ColourInvalid => "Use six hex digits, like #1d2433", "Потрібно шість шістнадцяткових цифр, як-от #1d2433";
         SolidFailed => "Could not create the colour image:", "Не вдалося створити зображення кольору:";
         FolderFailed => "Could not open the folder:", "Не вдалося відкрити теку:";
+        Screen => "Screen", "Екран";
+        ScreenHint => "Choose a picture for all screens or for one of them", "Оберіть зображення для всіх екранів або для одного";
+        AllScreens => "All", "Усі";
+        SameAsOthers => "Use the shared picture", "Спільне зображення";
+        Slideshow => "Slideshow", "Слайдшоу";
+        SlideshowHint => "Change the picture by itself. A screen with its own picture keeps it.", "Змінювати зображення автоматично. Екран із власним зображенням зберігає його.";
+        SlideshowFolder => "Folder", "Тека";
+        SlideshowNoFolder => "There is no such folder", "Такої теки немає";
+        SlideshowEvery => "Change every", "Змінювати кожні";
         Pixels => "px", "пкс";
     }
 }
@@ -67,6 +77,19 @@ pub enum Msg {
     BackdropHex(String),
     OpenFolder,
     FolderOpened(Result<(), String>),
+    Screens(Vec<glide_ipc::OutputInfo>),
+    Screen(Option<String>),
+    Shared,
+    Slideshow(Slideshow),
+}
+
+#[derive(Debug, Clone)]
+pub enum Slideshow {
+    On(bool),
+    Folder(String),
+    ApplyFolder,
+    Checked(Option<PathBuf>),
+    Every(Minutes),
 }
 
 #[allow(clippy::struct_excessive_bools)] // independent loading and validation flags
@@ -83,6 +106,28 @@ pub struct Page {
     error: Option<(tr::Key, String)>,
     // The colour still being written; a newer choice clears it so a late SolidReady can't override that choice.
     solid_pending: Option<[u8; 3]>,
+    screens: Vec<glide_ipc::OutputInfo>,
+    screen: Option<String>,
+    slideshow_folder: Option<String>,
+    slideshow_invalid: bool,
+}
+
+const BUILTIN: &str = "builtin";
+const EVERY: [i64; 8] = [1, 5, 10, 15, 30, 60, 180, 1440];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Minutes(pub i64, String);
+
+impl std::fmt::Display for Minutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl Minutes {
+    fn new(minutes: i64, c: &Ctx) -> Self {
+        Self(minutes, format!("{minutes} {}", c.t(K::MinutesShort)))
+    }
 }
 
 pub const PALETTE: &[[u8; 3]] = &[[0x1d, 0x24, 0x33], [0x12, 0x14, 0x18], [0x3a, 0x3d, 0x44], [0xe9, 0xe5, 0xdc]];
@@ -132,13 +177,17 @@ impl Pane for Page {
         "тло",
         "зображен",
         "колір",
+        "slideshow",
+        "слайдшоу",
     ];
 
     fn open(&mut self, _c: Ctx, config: &ConfigStore) -> Task<Msg> {
+        let screens =
+            Task::perform(blocking(|| display::read().outputs), |screens| Msg::Screens(screens.unwrap_or_default()));
         if self.loaded || self.loading {
-            return Task::none();
+            return screens;
         }
-        self.load(config)
+        Task::batch([screens, self.load(config)])
     }
 
     fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
@@ -155,13 +204,20 @@ impl Pane for Page {
             }
             Msg::Pick(path) => {
                 self.solid_pending = None;
-                config.set_wallpaper(Some(&path));
+                self.choose(config, Some(&path));
             }
             Msg::UseBuiltin => {
                 self.solid_pending = None;
-                config.set_wallpaper(None);
+                self.choose(config, None);
             }
             Msg::SetFit(fit) => config.set_wallpaper_fit(fit),
+            Msg::Screens(screens) => self.set_screens(screens),
+            Msg::Screen(name) => {
+                self.solid_pending = None;
+                self.screen = name;
+            }
+            Msg::Shared => self.share(config),
+            Msg::Slideshow(msg) => return self.update_slideshow(msg, config),
             Msg::CustomPath(path) => {
                 self.custom_path = path;
                 self.custom_invalid = false;
@@ -176,7 +232,7 @@ impl Pane for Page {
             Msg::CustomChecked(found) => {
                 if let Some(expanded) = found {
                     self.solid_pending = None;
-                    config.set_wallpaper(Some(&expanded));
+                    self.choose(config, Some(&expanded));
                     self.custom_path.clear();
                     if !self.has(&expanded) {
                         return Task::perform(blocking(move || wallpaper::thumbnail(&expanded)), |thumb| {
@@ -187,12 +243,8 @@ impl Pane for Page {
                     self.custom_invalid = true;
                 }
             }
-            Msg::CustomThumbnail(Some(thumb)) => {
-                if !self.has(&thumb.path) {
-                    self.gallery.items.insert(0, thumb);
-                }
-            }
-            Msg::CustomThumbnail(None) => {}
+            Msg::CustomThumbnail(Some(thumb)) if !self.has(&thumb.path) => self.gallery.items.insert(0, thumb),
+            Msg::CustomThumbnail(_) => {}
             Msg::Solid(rgb) => return self.apply_solid(rgb),
             Msg::SolidHex(text) => {
                 self.solid_hex = text;
@@ -210,7 +262,7 @@ impl Pane for Page {
                 self.solid_pending = None;
                 self.error = None;
                 self.backdrop_edit = None;
-                config.set_wallpaper(Some(&path));
+                self.choose(config, Some(&path));
                 config.set_str("general", "background", &wallpaper::hex(rgb));
             }
             Msg::SolidReady(_, Err(err)) => {
@@ -246,21 +298,28 @@ impl Pane for Page {
 
 impl Page {
     pub(crate) fn view_primary<'a>(&'a self, c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
-        let current = config.wallpaper();
+        let current = self.chosen(config);
         let current = current.as_deref();
         let error = self.error.as_ref().map(|(key, detail)| {
             let message = format!("{} {detail}", c.t(*key));
             widgets::banner(c.theme, crate::theme::Tone::Danger, Icon::Warning, message, None)
         });
-        column![error, self.gallery_group(c, current), self.fit_group(c, config)].spacing(theme::SECTION_GAP).into()
+        column![error, self.screen_group(c, config), self.gallery_group(c, current), self.fit_group(c, config)]
+            .spacing(theme::SECTION_GAP)
+            .into()
     }
 
     pub(crate) fn view_additional<'a>(&'a self, c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
-        let current = config.wallpaper();
+        let current = self.chosen(config);
         let current = current.as_deref();
-        column![self.hero(c, config, current), self.colours_group(c, current), self.custom_group(c)]
-            .spacing(theme::SECTION_GAP)
-            .into()
+        column![
+            self.hero(c, config, current),
+            self.slideshow_group(c, config),
+            self.colours_group(c, current),
+            self.custom_group(c)
+        ]
+        .spacing(theme::SECTION_GAP)
+        .into()
     }
 }
 
@@ -271,6 +330,144 @@ enum Look<'a> {
 }
 
 impl Page {
+    fn set_screens(&mut self, screens: Vec<glide_ipc::OutputInfo>) {
+        if self.screen.as_ref().is_some_and(|name| !screens.iter().any(|screen| screen.name == *name)) {
+            self.screen = None;
+        }
+        self.screens = screens;
+    }
+
+    fn share(&mut self, config: &mut ConfigStore) {
+        self.solid_pending = None;
+        if let Some(name) = self.screen.as_deref() {
+            config.set_output_wallpaper(name, None);
+        }
+    }
+
+    fn update_slideshow(&mut self, msg: Slideshow, config: &mut ConfigStore) -> Task<Msg> {
+        match msg {
+            Slideshow::On(false) => config.remove("general", "wallpaper-folder"),
+            Slideshow::On(true) => {
+                return Task::perform(
+                    blocking(|| wallpaper::user_folder().filter(|folder| folder.is_dir())),
+                    |found| {
+                        Msg::Slideshow(Slideshow::Checked(
+                            found.flatten().or_else(|| Some(PathBuf::from("/usr/share/backgrounds"))),
+                        ))
+                    },
+                );
+            }
+            Slideshow::Folder(text) => {
+                self.slideshow_folder = Some(text);
+                self.slideshow_invalid = false;
+            }
+            Slideshow::ApplyFolder => {
+                let Some(folder) = self.slideshow_folder.as_deref().map(|text| expand_home(text.trim())) else {
+                    return Task::none();
+                };
+                return Task::perform(blocking(move || folder.is_dir().then_some(folder)), |found| {
+                    Msg::Slideshow(Slideshow::Checked(found.flatten()))
+                });
+            }
+            Slideshow::Checked(Some(folder)) => {
+                self.slideshow_folder = None;
+                self.slideshow_invalid = false;
+                config.set_str("general", "wallpaper-folder", &folder.to_string_lossy());
+            }
+            Slideshow::Checked(None) => self.slideshow_invalid = true,
+            Slideshow::Every(minutes) => config.set_int("general", "wallpaper-interval-minutes", minutes.0),
+        }
+        Task::none()
+    }
+
+    fn chosen(&self, config: &ConfigStore) -> Option<PathBuf> {
+        let own = self.screen.as_deref().and_then(|name| config.output_wallpaper(name));
+        own.or_else(|| config.wallpaper()).filter(|path| path != Path::new(BUILTIN))
+    }
+
+    fn choose(&self, config: &mut ConfigStore, path: Option<&Path>) {
+        if let Some(name) = self.screen.as_deref() {
+            config.set_output_wallpaper(name, Some(path.unwrap_or(Path::new(BUILTIN))));
+            if let Some(screen) = self.screens.iter().find(|screen| screen.name == name) {
+                config.tag_output(name, &screen.make, &screen.model);
+            }
+            return;
+        }
+        for screen in &self.screens {
+            if config.output_wallpaper(&screen.name).is_some() {
+                config.set_output_wallpaper(&screen.name, None);
+            }
+        }
+        config.remove("general", "wallpaper-folder");
+        config.set_wallpaper(path);
+    }
+
+    fn screen_group<'a>(&'a self, c: &Ctx, config: &'a ConfigStore) -> Option<Element<'a, Msg>> {
+        if self.screens.len() < 2 {
+            return None;
+        }
+        let t = c.theme;
+        let mut options = vec![(0, c.t(tr::Key::AllScreens).to_string())];
+        options.extend(self.screens.iter().enumerate().map(|(index, screen)| (index + 1, screen.name.clone())));
+        let selected = self.screens.iter().position(|screen| Some(&screen.name) == self.screen.as_ref());
+        let pick = |index: usize| {
+            Msg::Screen(
+                index.checked_sub(1).and_then(|index| self.screens.get(index)).map(|screen| screen.name.clone()),
+            )
+        };
+        let own = self.screen.as_deref().is_some_and(|name| config.output_wallpaper(name).is_some());
+        let row = Row::new(t, c.t(tr::Key::Screen))
+            .subtitle(c.t(tr::Key::ScreenHint))
+            .suffix(gated(*c, widgets::segmented(t, options, selected.map_or(0, |index| index + 1), pick)))
+            .stacked(t.compact)
+            .build();
+        let mut group = Group::new(t).push(row);
+        if own {
+            let shared = widgets::secondary(t, c.t(tr::Key::SameAsOthers), Some(Msg::Shared));
+            group = group.push(container(gated(*c, shared)).padding([8.0, theme::ROW_PADDING_X]));
+        }
+        Some(group.build())
+    }
+
+    fn slideshow_group<'a>(&'a self, c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
+        let t = c.theme;
+        let folder = config.wallpaper_folder();
+        let title = c.t(tr::Key::Slideshow);
+        let mut group =
+            Group::new(t).push(switch_row(*c, title, c.t(tr::Key::SlideshowHint), folder.is_some(), |on| {
+                Msg::Slideshow(Slideshow::On(on))
+            }));
+        if let Some(folder) = folder {
+            let folder = folder.to_string_lossy();
+            let typed = self.slideshow_folder.as_deref().unwrap_or(&folder);
+            let field = widgets::field(
+                t,
+                "~/Pictures/Wallpapers",
+                typed,
+                |text| Msg::Slideshow(Slideshow::Folder(text)),
+                Some(Msg::Slideshow(Slideshow::ApplyFolder)),
+                self.slideshow_invalid,
+            );
+            let mut row = Row::new(t, c.t(tr::Key::SlideshowFolder));
+            if self.slideshow_invalid {
+                row = row.subtitle(c.t(tr::Key::SlideshowNoFolder));
+            }
+            let every = config.int_or("general", "wallpaper-interval-minutes", 30);
+            let choices = EVERY.iter().map(|&minutes| Minutes::new(minutes, c)).collect();
+            let every = widgets::dropdown(
+                t,
+                choices,
+                Some(Minutes::new(every, c)),
+                |every| Msg::Slideshow(Slideshow::Every(every)),
+                140.0,
+            );
+            group = group
+                .push(row.suffix(apply_field(c, field, Msg::Slideshow(Slideshow::ApplyFolder), 340.0)).build())
+                .push(Row::new(t, c.t(tr::Key::SlideshowEvery)).suffix(gated(*c, every)).build());
+        }
+        group.build()
+    }
+
     fn load(&mut self, config: &ConfigStore) -> Task<Msg> {
         self.loading = true;
         let current = config.wallpaper();

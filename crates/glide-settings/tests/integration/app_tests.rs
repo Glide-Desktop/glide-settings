@@ -643,11 +643,13 @@ fn multitasking_panel_writes_workspace_overview_and_snapping_keys() {
     let _ = app.update(Message::Multitasking(Msg::OverviewLabels(false)));
     let _ = app.update(Message::Multitasking(Msg::HotCorner(true)));
     let _ = app.update(Message::Multitasking(Msg::EdgeSnapping(false)));
+    let _ = app.update(Message::Multitasking(Msg::GridColumns(4)));
     let config = app.config();
     assert_eq!(config.get_str("workspaces", "new-window"), Some("active-workspace"));
     assert_eq!(config.get_bool("overview", "label"), Some(false));
     assert_eq!(config.get_bool("overview", "hot-corner"), Some(true));
     assert_eq!(config.get_bool("windows", "edge-snapping"), Some(false));
+    assert_eq!(config.get_int("windows", "grid-columns"), Some(4));
 }
 
 #[test]
@@ -690,6 +692,31 @@ fn turning_the_border_on_keeps_a_custom_width() {
 }
 
 #[test]
+fn a_wallpaper_can_belong_to_one_screen() {
+    use glide_settings::panels::wallpaper::{Msg, Slideshow};
+    let screen = |name: &str| glide_ipc::OutputInfo { name: name.into(), ..glide_ipc::OutputInfo::default() };
+    let own = |app: &App| app.config().output_wallpaper("DP-1").map(|path| path.display().to_string());
+    let mut app = app("[general]\nwallpaper = \"/tmp/old.png\"\n");
+    let _ = app.update(Message::Wallpaper(Msg::Screens(vec![screen("eDP-1"), screen("DP-1")])));
+    let _ = app.update(Message::Wallpaper(Msg::Screen(Some("DP-1".into()))));
+    let _ = app.update(Message::Wallpaper(Msg::Pick("/tmp/own.png".into())));
+    assert_eq!(own(&app).as_deref(), Some("/tmp/own.png"));
+    assert_eq!(app.config().get_str("general", "wallpaper"), Some("/tmp/old.png"));
+    let _ = app.update(Message::Wallpaper(Msg::UseBuiltin));
+    assert_eq!(own(&app).as_deref(), Some("builtin"));
+    let _ = app.update(Message::Wallpaper(Msg::Shared));
+    assert_eq!(own(&app), None);
+    let _ = app.update(Message::Wallpaper(Msg::Pick("/tmp/own.png".into())));
+    let _ = app.update(Message::Wallpaper(Msg::Screen(None)));
+    let _ = app.update(Message::Wallpaper(Msg::Slideshow(Slideshow::Checked(Some("/tmp/slides".into())))));
+    assert_eq!(app.config().get_str("general", "wallpaper-folder"), Some("/tmp/slides"));
+    let _ = app.update(Message::Wallpaper(Msg::Pick("/tmp/all.png".into())));
+    assert_eq!(own(&app), None, "a picture for all screens replaces the separate ones");
+    assert_eq!(app.config().get_str("general", "wallpaper"), Some("/tmp/all.png"));
+    assert_eq!(app.config().get_str("general", "wallpaper-folder"), None, "and ends the slideshow");
+}
+
+#[test]
 fn wallpaper_panel_writes_general_keys() {
     use glide_settings::panels::wallpaper::Msg;
     use glide_settings::services::config::WallpaperFit;
@@ -710,7 +737,11 @@ fn wallpaper_panel_writes_general_keys() {
     let _ = app.update(Message::Wallpaper(Msg::Solid([9, 9, 9])));
     let _ = app.update(Message::Wallpaper(Msg::Pick("/tmp/new.jpg".into())));
     let _ = app.update(Message::Wallpaper(Msg::SolidReady([9, 9, 9], Ok("/tmp/solid-090909.png".into()))));
-    assert_eq!(app.config().get_str("general", "wallpaper"), Some("/tmp/new.jpg"), "a late solid colour loses to a newer pick");
+    assert_eq!(
+        app.config().get_str("general", "wallpaper"),
+        Some("/tmp/new.jpg"),
+        "a late solid colour loses to a newer pick"
+    );
     let _ = app.update(Message::Wallpaper(Msg::Solid([1, 2, 3])));
     let _ = app.update(Message::Wallpaper(Msg::SolidReady([1, 2, 3], Ok("/tmp/solid-010203.png".into()))));
     assert_eq!(app.config().get_str("general", "wallpaper"), Some("/tmp/solid-010203.png"));

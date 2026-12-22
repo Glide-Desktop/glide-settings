@@ -27,6 +27,8 @@ mod tr {
         Day => "Day", "День";
         Night => "Night", "Ніч";
         ScheduleHint => "Switching night light by hand keeps it that way until the next scheduled change", "Якщо перемкнути нічне світло вручну, воно так і залишиться до наступної зміни за розкладом";
+        Sunset => "From sunset to sunrise", "Від заходу до сходу сонця";
+        SunsetHint => "Worked out from the city of your time zone. Where the sun does not set, your own hours apply", "Обчислюється за містом вашого часового поясу. Де сонце не заходить, діють ваші години";
         Presets => "Quick presets", "Швидкі варіанти";
         Timeline => "Active hours", "Години роботи";
         Interval => "Time interval", "Часовий інтервал";
@@ -49,6 +51,7 @@ pub enum Msg {
     SettleTemperature(u64),
     ResetTemperature,
     NightSchedule(bool),
+    Sunset(bool),
     NightFrom(String),
     NightTo(String),
     CommitNight,
@@ -83,6 +86,8 @@ impl Pane for Page {
         "тепл",
         "синє світло",
         "температура",
+        "sunset",
+        "захід сонця",
     ];
     const POLLS: bool = true;
 
@@ -132,6 +137,7 @@ impl Pane for Page {
                 config.remove("night-light", "temperature");
             }
             Msg::NightSchedule(on) => config.set_bool("night-light", "schedule", on),
+            Msg::Sunset(on) => config.set_bool("night-light", "sunset", on),
             Msg::NightFrom(value) => {
                 self.night_from = Some(value);
                 self.commit_night(config);
@@ -292,6 +298,14 @@ impl Page {
                 .build(),
         ];
         if scheduled {
+            rows.push(
+                Row::new(t, c.t(tr::Key::Sunset))
+                    .subtitle(c.t(tr::Key::SunsetHint))
+                    .suffix(toggle(*c, config.night_light_sunset(), Msg::Sunset))
+                    .build(),
+            );
+        }
+        if scheduled && !config.night_light_sunset() {
             let invalid_from = parse_clock(&from).is_none();
             let invalid_to = parse_clock(&to).is_none();
             let fields = row![

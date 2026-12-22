@@ -716,6 +716,30 @@ impl ConfigStore {
     }
 
     #[must_use]
+    pub fn output_wallpaper(&self, name: &str) -> Option<PathBuf> {
+        let path = self.output_table(name)?.get("wallpaper")?.as_str()?;
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+
+    pub fn set_output_wallpaper(&mut self, name: &str, path: Option<&Path>) {
+        if self.error.is_some() || self.output_wallpaper(name).as_deref() == path {
+            return;
+        }
+        let table = self.output_table_mut(name);
+        if let Some(path) = path {
+            table.insert("wallpaper", value(path.to_string_lossy().as_ref()));
+        } else {
+            table.remove("wallpaper");
+        }
+        self.dirty = true;
+    }
+
+    #[must_use]
+    pub fn wallpaper_folder(&self) -> Option<PathBuf> {
+        self.get_str("general", "wallpaper-folder").filter(|path| !path.is_empty()).map(PathBuf::from)
+    }
+
+    #[must_use]
     pub fn wallpaper_fit(&self) -> WallpaperFit {
         self.get_str("general", "wallpaper-fit").and_then(WallpaperFit::from_key).unwrap_or_default()
     }
@@ -742,6 +766,11 @@ impl ConfigStore {
     #[must_use]
     pub fn night_light_schedule(&self) -> bool {
         self.bool_or("night-light", "schedule", false)
+    }
+
+    #[must_use]
+    pub fn night_light_sunset(&self) -> bool {
+        self.bool_or("night-light", "sunset", false)
     }
 
     #[must_use]
@@ -880,6 +909,24 @@ impl ConfigStore {
             table.insert("mode", value(mode));
         } else {
             table.remove("mode");
+        }
+        self.dirty = true;
+    }
+
+    #[must_use]
+    pub fn output_rotation(&self, name: &str) -> i64 {
+        self.output_table(name).and_then(|table| table.get("rotation")?.as_integer()).unwrap_or(0)
+    }
+
+    pub fn set_output_rotation(&mut self, name: &str, degrees: i64) {
+        if self.error.is_some() || self.output_rotation(name) == degrees {
+            return;
+        }
+        let table = self.output_table_mut(name);
+        if degrees == 0 {
+            table.remove("rotation");
+        } else {
+            table.insert("rotation", value(degrees));
         }
         self.dirty = true;
     }

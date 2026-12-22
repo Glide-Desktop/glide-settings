@@ -61,6 +61,15 @@ pub(crate) const NAMED_ACTIONS: &[&str] = &[
     "tile-right",
     "tile-maximize",
     "tile-restore",
+    "tile-top-left",
+    "tile-top-right",
+    "tile-bottom-left",
+    "tile-bottom-right",
+    "tile-left-third",
+    "tile-center-third",
+    "tile-right-third",
+    "tile-left-two-thirds",
+    "tile-right-two-thirds",
     "move-window-to-monitor-left",
     "move-window-to-monitor-right",
     "force-quit",
@@ -78,6 +87,7 @@ pub(crate) const NAMED_ACTIONS: &[&str] = &[
     "focus-dock",
     "toggle-launcher",
     "run-command",
+    "emoji-picker",
     "terminal",
     "screenshot",
     "screenshot-screen",
@@ -145,6 +155,15 @@ impl Action {
                 | "tile-right"
                 | "tile-maximize"
                 | "tile-restore"
+                | "tile-top-left"
+                | "tile-top-right"
+                | "tile-bottom-left"
+                | "tile-bottom-right"
+                | "tile-left-third"
+                | "tile-center-third"
+                | "tile-right-third"
+                | "tile-left-two-thirds"
+                | "tile-right-two-thirds"
                 | "move-window-to-monitor-left"
                 | "move-window-to-monitor-right" => Category::Windows,
                 "next-workspace"
@@ -160,6 +179,7 @@ impl Action {
                 | "focus-dock" => Category::Switching,
                 "toggle-launcher"
                 | "run-command"
+                | "emoji-picker"
                 | "terminal"
                 | "screenshot"
                 | "screenshot-screen"

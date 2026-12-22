@@ -19,8 +19,12 @@ mod tr {
         HotCorner => "Hot corner", "Гарячий кут";
         HotCornerHint => "Push the pointer into the top-left corner to open the overview", "Відведіть вказівник у верхній лівий кут, щоб відкрити огляд";
         Snapping => "Edge snapping", "Прилипання до країв";
-        SnappingHint => "Drag a window to the left or right edge to fill half the screen, or to the top to maximize it", "Перетягніть вікно до лівого чи правого краю, щоб зайняти половину екрана, або вгору, щоб розгорнути його";
+        SnappingHint => "Drag a window to the left or right edge to fill half the screen, to a corner of that edge for a quarter, or to the top to maximize it", "Перетягніть вікно до лівого чи правого краю, щоб зайняти половину екрана, до кута цього краю, щоб зайняти чверть, або вгору, щоб розгорнути його";
         SnapWindows => "Snap windows to screen edges", "Прилипання вікон до країв екрана";
+        Grid => "Window grid", "Сітка вікон";
+        GridHint => "Hold Shift while dragging a window to drop it into a cell of the grid", "Утримуйте Shift під час перетягування вікна, щоб покласти його в клітинку сітки";
+        GridColumns => "Columns", "Стовпців";
+        GridRows => "Rows", "Рядків";
         LeftHalf => "Left half", "Ліва половина";
         RightHalf => "Right half", "Права половина";
         Maximize => "Maximize", "Розгорнути";
@@ -41,6 +45,7 @@ mod tr {
 }
 
 pub(crate) const DEFAULT_FIXED: i64 = 4;
+pub(crate) const GRID_CHOICES: [u8; 6] = [1, 2, 3, 4, 5, 6];
 pub(crate) const FIXED_CHOICES: [u8; 9] = [2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +54,8 @@ pub enum Msg {
     OverviewLabels(bool),
     HotCorner(bool),
     EdgeSnapping(bool),
+    GridColumns(u8),
+    GridRows(u8),
     Fixed(bool),
     FixedCount(u8),
 }
@@ -65,6 +72,8 @@ impl Pane for Page {
         "hot corner",
         "snap",
         "tiling",
+        "grid",
+        "сітка",
         "alt+tab",
         "switcher",
         "робоч",
@@ -81,6 +90,8 @@ impl Pane for Page {
             Msg::OverviewLabels(on) => config.set_bool("overview", "label", on),
             Msg::HotCorner(on) => config.set_bool("overview", "hot-corner", on),
             Msg::EdgeSnapping(on) => config.set_bool("windows", "edge-snapping", on),
+            Msg::GridColumns(count) => config.set_int("windows", "grid-columns", i64::from(count)),
+            Msg::GridRows(count) => config.set_int("windows", "grid-rows", i64::from(count)),
             Msg::Fixed(true) => config.set_int("workspaces", "fixed", DEFAULT_FIXED),
             Msg::Fixed(false) => config.remove("workspaces", "fixed"),
             Msg::FixedCount(count) => config.set_int("workspaces", "fixed", i64::from(count)),
@@ -93,6 +104,7 @@ impl Pane for Page {
             .spacing(theme::SECTION_GAP)
             .push(workspaces_group(&c, config))
             .push(snapping_group(&c, config))
+            .push(grid_group(&c, config))
             .push(shortcuts_group(&c, config))
             .into()
     }
@@ -163,6 +175,23 @@ fn snapping_group<'a>(c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
         .stacked_header(t.compact)
         .push(container(zones).center_x(iced::Fill).padding([12, 8]))
         .push(Row::new(t, c.t(tr::Key::SnapWindows)).suffix(toggle(*c, on, Msg::EdgeSnapping)).build())
+        .build()
+}
+
+fn grid_group<'a>(c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
+    let t = c.theme;
+    let count = |label: tr::Key, key: &str, fallback: i64, on_select: fn(u8) -> Msg| {
+        let selected = u8::try_from(config.int_or("windows", key, fallback)).ok();
+        Row::new(t, c.t(label))
+            .suffix(gated(*c, widgets::dropdown(t, GRID_CHOICES.to_vec(), selected, on_select, 120.0)))
+            .build()
+    };
+    Group::new(t)
+        .title(c.t(tr::Key::Grid))
+        .description(c.t(tr::Key::GridHint))
+        .stacked_header(t.compact)
+        .push(count(tr::Key::GridColumns, "grid-columns", 3, Msg::GridColumns))
+        .push(count(tr::Key::GridRows, "grid-rows", 2, Msg::GridRows))
         .build()
 }
 

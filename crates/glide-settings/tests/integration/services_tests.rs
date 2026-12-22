@@ -321,6 +321,10 @@ fn output_scale_updates_existing_table_or_appends_one() {
     assert_eq!(config.output_scale("eDP-1"), Some(1.5));
     config.set_output_scale("eDP-1", 1.25);
     config.set_output_scale("DP-2", 2.0);
+    config.set_output_rotation("DP-2", 90);
+    assert_eq!(config.output_rotation("DP-2"), 90);
+    config.set_output_rotation("DP-2", 0);
+    assert_eq!(config.output_rotation("DP-2"), 0);
     let reparsed = ConfigStore::parse(&config.to_text());
     assert_eq!(reparsed.output_scale("eDP-1"), Some(1.25));
     assert_eq!(reparsed.output_scale("DP-2"), Some(2.0));

@@ -32,6 +32,8 @@ mod tr {
         FastestHint => "The fastest rate for this resolution", "Найвища частота для цієї роздільності";
         Brightness => "Brightness", "Яскравість";
         BrightnessHint => "Built-in screen backlight", "Підсвічування вбудованого екрана";
+        Rotation => "Rotation", "Поворот";
+        RotationHint => "For a screen that stands on its side or upside down", "Для екрана, що стоїть боком або догори дриґом";
         Connector => "Connector", "Роз'єм";
         Model => "Model", "Модель";
         ScreenSize => "Screen size", "Розмір екрана";
@@ -178,6 +180,7 @@ pub enum Msg {
     Refresh,
     Select(usize),
     Scale(f64),
+    Rotate(i64),
     Mode(ModeChoice),
     Move(bool),
     Arrange(Arrangement),
@@ -224,6 +227,8 @@ impl Pane for Page {
         "refresh",
         "brightness",
         "arrangement",
+        "rotation",
+        "поворот",
         "hz",
         "монітор",
         "екран",
@@ -304,6 +309,14 @@ impl Page {
                     if !self.state.live {
                         output.scale = scale;
                     }
+                }
+                return self.guard_change(before, config);
+            }
+            Msg::Rotate(degrees) => {
+                let before = self.capture(config);
+                if let Some(output) = self.state.outputs.get(self.selected) {
+                    config.set_output_rotation(&output.name, degrees);
+                    config.tag_output(&output.name, &output.make, &output.model);
                 }
                 return self.guard_change(before, config);
             }
@@ -427,6 +440,9 @@ impl Page {
         };
         let mut logical = output.clone();
         logical.scale = self.effective_scale(config, index);
+        if config.output_rotation(&output.name) % 180 != 0 {
+            std::mem::swap(&mut logical.width, &mut logical.height);
+        }
         let (w, h) = display::logical_size(&logical);
         if w <= 0.0 || h <= 0.0 { (1920.0, 1080.0) } else { (w, h) }
     }
@@ -717,6 +733,18 @@ impl Page {
                     .stacked(t.compact)
                     .build(),
             );
+        let turns = [0, 90, 180, 270].map(|degrees| (degrees, format!("{degrees}°"))).to_vec();
+        group = group.push(
+            Row::new(t, c.t(tr::Key::Rotation))
+                .subtitle(c.t(tr::Key::RotationHint))
+                .suffix(widgets::inert(
+                    t,
+                    c.writable,
+                    widgets::segmented(t, turns, config.output_rotation(&output.name), Msg::Rotate),
+                ))
+                .stacked(t.compact)
+                .build(),
+        );
         let internal = display::is_internal(&output.name) || self.state.outputs.len() == 1;
         if let (Some(backlight), true) = (&self.state.backlight, internal) {
             let value = self.brightness.value.unwrap_or(backlight.percent);
