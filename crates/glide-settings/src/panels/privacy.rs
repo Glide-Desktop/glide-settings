@@ -48,7 +48,7 @@ mod tr {
         Clear => "Clear", "Очистити";
         Done => "Done", "Готово";
         Access => "Program access", "Доступ програм";
-        AccessHint => "Glide asks the first time a program tries to read the clipboard, type into other apps or record the screen", "Glide запитує, коли програма вперше намагається читати буфер обміну, вводити текст в інші програми чи записувати екран";
+        AccessHint => "Programs may use the clipboard without asking. Glide asks the first time a program tries to type into other apps or record the screen", "Програми користуються буфером обміну без запиту. Glide запитує, коли програма вперше намагається вводити текст в інші програми чи записувати екран";
         AccessNone => "No program has asked yet", "Жодна програма ще не запитувала";
         AccessClipboard => "Clipboard", "Буфер обміну";
         AccessInput => "Typing into other apps", "Введення в інші програми";

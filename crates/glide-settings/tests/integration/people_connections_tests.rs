@@ -337,21 +337,21 @@ fn passwords_are_redacted_and_generated_ones_are_valid_psks() {
 
 #[test]
 fn hotspot_and_hidden_settings_carry_the_right_modes() {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     let hotspot = network::hotspot_settings("Glide", "secret123");
-    assert_eq!(hotspot["802-11-wireless"]["mode"], Value::from("ap"));
-    assert_eq!(hotspot["ipv4"]["method"], Value::from("shared"));
-    assert_eq!(hotspot["connection"]["id"], Value::from(network::HOTSPOT_NAME));
+    assert_eq!(hotspot["802-11-wireless"]["mode"], Variant::from("ap"));
+    assert_eq!(hotspot["ipv4"]["method"], Variant::from("shared"));
+    assert_eq!(hotspot["connection"]["id"], Variant::from(network::HOTSPOT_NAME));
     let hidden = network::hidden_settings("Secret", Some("password"));
-    assert_eq!(hidden["802-11-wireless"]["hidden"], Value::from(true));
-    assert_eq!(hidden["802-11-wireless-security"]["key-mgmt"], Value::from("wpa-psk"));
+    assert_eq!(hidden["802-11-wireless"]["hidden"], Variant::from(true));
+    assert_eq!(hidden["802-11-wireless-security"]["key-mgmt"], Variant::from("wpa-psk"));
     assert!(!network::hidden_settings("Open", None).contains_key("802-11-wireless-security"));
 }
 
-fn props(pairs: Vec<(&str, zbus::zvariant::Value<'static>)>) -> bluetooth::Properties {
+fn props(pairs: Vec<(&str, zbus::Variant<'static>)>) -> bluetooth::Properties {
     pairs
         .into_iter()
-        .map(|(key, value)| (key.to_string(), zbus::zvariant::OwnedValue::try_from(value).expect("owned value")))
+        .map(|(key, value)| (key.to_string(), zbus::OwnedVariant::try_from(value).expect("owned value")))
         .collect()
 }
 
@@ -361,23 +361,23 @@ fn object(interfaces: Vec<(&str, bluetooth::Properties)>) -> std::collections::H
 
 #[test]
 fn bluetooth_state_comes_from_one_bluez_object_listing() {
-    use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
+    use zbus::{ObjectPath, OwnedObjectPath, Variant};
     let path = |text: &str| OwnedObjectPath::try_from(text).expect("path");
-    let adapter = || Value::from(ObjectPath::try_from("/org/bluez/hci0").expect("path"));
+    let adapter = || Variant::from(ObjectPath::try_from("/org/bluez/hci0").expect("path"));
     let objects: bluetooth::Objects = [
         (
             path("/org/bluez/hci0"),
             object(vec![(
                 "org.bluez.Adapter1",
                 props(vec![
-                    ("Address", Value::from("50:FE:0C:12:B7:86")),
-                    ("Name", Value::from("laptop")),
-                    ("Alias", Value::from("Artem's laptop")),
-                    ("Powered", Value::from(true)),
-                    ("PowerState", Value::from("on")),
-                    ("Discoverable", Value::from(true)),
-                    ("DiscoverableTimeout", Value::from(180u32)),
-                    ("Pairable", Value::from(false)),
+                    ("Address", Variant::from("50:FE:0C:12:B7:86")),
+                    ("Name", Variant::from("laptop")),
+                    ("Alias", Variant::from("Artem's laptop")),
+                    ("Powered", Variant::from(true)),
+                    ("PowerState", Variant::from("on")),
+                    ("Discoverable", Variant::from(true)),
+                    ("DiscoverableTimeout", Variant::from(180u32)),
+                    ("Pairable", Variant::from(false)),
                 ]),
             )]),
         ),
@@ -387,23 +387,23 @@ fn bluetooth_state_comes_from_one_bluez_object_listing() {
                 (
                     "org.bluez.Device1",
                     props(vec![
-                        ("Address", Value::from("AC:3E:B1:98:2D:BF")),
-                        ("Alias", Value::from("Pixel Buds")),
-                        ("Icon", Value::from("audio-headset")),
-                        ("Paired", Value::from(true)),
-                        ("Trusted", Value::from(true)),
-                        ("Connected", Value::from(true)),
+                        ("Address", Variant::from("AC:3E:B1:98:2D:BF")),
+                        ("Alias", Variant::from("Pixel Buds")),
+                        ("Icon", Variant::from("audio-headset")),
+                        ("Paired", Variant::from(true)),
+                        ("Trusted", Variant::from(true)),
+                        ("Connected", Variant::from(true)),
                         ("Adapter", adapter()),
                     ]),
                 ),
-                ("org.bluez.Battery1", props(vec![("Percentage", Value::from(85u8))])),
+                ("org.bluez.Battery1", props(vec![("Percentage", Variant::from(85u8))])),
             ]),
         ),
         (
             path("/org/bluez/hci0/dev_11_22_33_44_55_66"),
             object(vec![(
                 "org.bluez.Device1",
-                props(vec![("Address", Value::from("11:22:33:44:55:66")), ("Adapter", adapter())]),
+                props(vec![("Address", Variant::from("11:22:33:44:55:66")), ("Adapter", adapter())]),
             )]),
         ),
     ]

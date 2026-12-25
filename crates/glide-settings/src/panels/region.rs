@@ -140,13 +140,7 @@ fn load() -> Snapshot {
     }
     installed.sort();
     let formats = locale::all_formats(&installed);
-    Snapshot {
-        bus: zbus::blocking::Connection::system().is_ok(),
-        system,
-        installed,
-        formats,
-        zone: Some(Zone::system()),
-    }
+    Snapshot { bus: glide_bus::Connection::system().is_ok(), system, installed, formats, zone: Some(Zone::system()) }
 }
 
 impl Snapshot {

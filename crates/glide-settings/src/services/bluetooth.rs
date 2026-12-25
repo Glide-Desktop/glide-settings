@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::run;
 
@@ -62,7 +62,7 @@ pub fn is_anonymous(device: &BtDevice) -> bool {
     name.is_empty() || name.eq_ignore_ascii_case(&device.address)
 }
 
-pub type Properties = HashMap<String, OwnedValue>;
+pub type Properties = HashMap<String, OwnedVariant>;
 pub type Objects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
 
 fn text(props: &Properties, key: &str) -> Option<String> {
@@ -98,7 +98,7 @@ pub fn from_objects(objects: &Objects) -> BluetoothState {
         .values()
         .filter_map(|interfaces| {
             let props = interfaces.get("org.bluez.Device1")?;
-            if let Some(Value::ObjectPath(owner)) = props.get("Adapter").map(|value| &**value)
+            if let Some(Variant::ObjectPath(owner)) = props.get("Adapter").map(|value| &**value)
                 && owner.as_str() != adapter_path.as_str()
             {
                 return None;
@@ -167,8 +167,8 @@ fn act(args: &[&str]) -> Result<String, String> {
 }
 
 fn managed_objects() -> zbus::Result<Objects> {
-    let bus = zbus::blocking::Connection::system()?;
-    let manager = zbus::blocking::Proxy::new(&bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")?;
+    let bus = glide_bus::Connection::system()?;
+    let manager = glide_bus::Proxy::new(&bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")?;
     manager.call("GetManagedObjects", &())
 }
 
@@ -213,7 +213,7 @@ pub(crate) fn set_device_alias(address: &str, name: &str) -> Result<String, Stri
     let name = clean_alias(name).ok_or_else(|| "Enter a name".to_string())?;
     let result = (|| -> zbus::Result<()> {
         let objects = managed_objects()?;
-        let bus = zbus::blocking::Connection::system()?;
+        let bus = glide_bus::Connection::system()?;
         let path = objects
             .iter()
             .find(|(_, interfaces)| {
@@ -226,7 +226,7 @@ pub(crate) fn set_device_alias(address: &str, name: &str) -> Result<String, Stri
             })
             .map(|(path, _)| path.clone())
             .ok_or_else(|| zbus::Error::Failure(format!("{address} is not known to BlueZ")))?;
-        let device = zbus::blocking::Proxy::new(&bus, "org.bluez", path, "org.bluez.Device1")?;
+        let device = glide_bus::Proxy::new(&bus, "org.bluez", path, "org.bluez.Device1")?;
         device.set_property("Alias", name.as_str()).map_err(zbus::Error::from)
     })();
     result.map(|()| String::new()).map_err(|err| format!("BlueZ: {err}"))

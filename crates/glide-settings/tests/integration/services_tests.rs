@@ -141,14 +141,14 @@ fn wifi_password_never_reaches_argv() {
 
 #[test]
 fn wireless_settings_carry_the_psk_and_raw_ssid() {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     let settings = network::wireless_settings("Café", "secret", true);
-    assert_eq!(settings["802-11-wireless"]["ssid"], Value::from("Café".as_bytes()));
+    assert_eq!(settings["802-11-wireless"]["ssid"], Variant::from("Café".as_bytes()));
     let security = &settings["802-11-wireless-security"];
-    assert_eq!(security["psk"], Value::from("secret"));
+    assert_eq!(security["psk"], Variant::from("secret"));
     assert!(!security.contains_key("key-mgmt"));
     let hidden = network::wireless_settings("Hidden", "secret", false);
-    assert_eq!(hidden["802-11-wireless-security"]["key-mgmt"], Value::from("wpa-psk"));
+    assert_eq!(hidden["802-11-wireless-security"]["key-mgmt"], Variant::from("wpa-psk"));
 }
 
 #[test]

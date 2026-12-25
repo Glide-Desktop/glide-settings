@@ -1,4 +1,4 @@
-use zbus::blocking::{Connection, Proxy};
+use glide_bus::{Connection, Proxy, block_on, error_reply};
 use zbus::proxy::MethodFlags;
 
 use super::run;
@@ -128,38 +128,37 @@ pub(crate) fn system_proxy(dest: &'static str, path: &'static str) -> Result<Pro
 
 pub(crate) fn authorized_call<B>(proxy: &Proxy<'_>, method: &str, body: &B) -> Result<(), String>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
+    B: serde::Serialize + zbus::DynamicType,
 {
-    proxy
-        .call_with_flags::<_, _, ()>(method, MethodFlags::AllowInteractiveAuth.into(), body)
+    block_on(proxy.inner().call_with_flags::<_, _, ()>(method, MethodFlags::ALLOW_INTERACTIVE_AUTH, body))
         .map(|_| ())
         .map_err(|err| describe(&err))
 }
 
 fn call<B>(method: &str, body: &B) -> Result<(), String>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
+    B: serde::Serialize + zbus::DynamicType,
 {
     authorized_call(&system_proxy(DEST, PATH)?, method, body)
 }
 
 #[must_use]
 pub fn describe(err: &zbus::Error) -> String {
-    match err {
-        zbus::Error::MethodError(name, message, _) => {
-            let text = message.clone().unwrap_or_default();
-            if name.as_str().ends_with("InteractiveAuthorizationRequired")
-                || name.as_str().ends_with("AccessDenied")
-                || name.as_str().ends_with("NotAuthorized")
+    match error_reply(err) {
+        Some((name, text)) => {
+            let text = text.unwrap_or_default();
+            if name.ends_with("InteractiveAuthorizationRequired")
+                || name.ends_with("AccessDenied")
+                || name.ends_with("NotAuthorized")
             {
                 format!("{text} ({name})").trim().to_string()
             } else if text.is_empty() {
-                name.to_string()
+                name
             } else {
-                text
+                text.to_string()
             }
         }
-        other => other.to_string(),
+        None => err.to_string(),
     }
 }
 
@@ -219,4 +218,13 @@ pub fn uses_12_hour(lc_all: Option<&str>, lc_time: Option<&str>, lang: Option<&s
 pub(crate) fn env_uses_12_hour() -> bool {
     let var = |name: &str| std::env::var(name).ok();
     uses_12_hour(var("LC_ALL").as_deref(), var("LC_TIME").as_deref(), var("LANG").as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_refusal_is_named_also_when_it_is_a_standard_dbus_error() {
+        let refused = zbus::Error::from(zbus::fdo::Error::AccessDenied("no".into()));
+        assert_eq!(super::describe(&refused), "no (org.freedesktop.DBus.Error.AccessDenied)");
+    }
 }

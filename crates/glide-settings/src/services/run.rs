@@ -102,12 +102,16 @@ where
     receiver.await.ok()
 }
 
+/// Longer than any of the tools takes to answer (a Wi-Fi scan is the slowest); one that hangs must
+/// not keep its page loading forever.
+const READ_LIMIT: Duration = Duration::from_secs(30);
+
 #[must_use]
 pub fn output(program: &str, args: &[&str]) -> Option<String> {
-    let result = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    result.status.success().then(|| String::from_utf8_lossy(&result.stdout).into_owned())
+    output_within(program, args, READ_LIMIT)
 }
 
+/// Without a deadline: changes may wait for the user's password or run until a window is closed.
 pub fn status(program: &str, args: &[&str]) -> Result<String, String> {
     let result =
         Command::new(program).args(args).stdin(Stdio::null()).output().map_err(|err| format!("{program}: {err}"))?;

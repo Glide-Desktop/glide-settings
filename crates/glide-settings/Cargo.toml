@@ -33,12 +33,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 glide-config.workspace = true
 glide-sdk.workspace = true
 glide-app.workspace = true
+glide-bus.workspace = true
 glide-ipc.workspace = true
 glide-netbird.workspace = true
 glide-paint.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 toml.workspace = true
 toml_edit = "0.25"
 zbus.workspace = true

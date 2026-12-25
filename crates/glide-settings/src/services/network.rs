@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{OwnedObjectPath, Value};
+use glide_bus::{Connection, Proxy};
+use zbus::{OwnedObjectPath, Variant};
 
 use super::run;
 
@@ -228,7 +228,19 @@ pub fn set_airplane(on: bool) -> Result<String, String> {
     let (rfkill, radio) = if on { ("block", "off") } else { ("unblock", "on") };
     let blocked = run::status("rfkill", &[rfkill, "all"]);
     let radios = run::status("nmcli", &["radio", "all", radio]);
-    blocked.or(radios)
+    airplane_result(run::available("rfkill").then_some(blocked), run::available("nmcli").then_some(radios))
+}
+
+/// Either tool alone is enough where the other isn't installed, but one that failed left radios as
+/// they were.
+fn airplane_result(
+    rfkill: Option<Result<String, String>>, nmcli: Option<Result<String, String>>,
+) -> Result<String, String> {
+    match (rfkill, nmcli) {
+        (None, None) => Err("neither rfkill nor nmcli is installed".into()),
+        (Some(only), None) | (None, Some(only)) => only,
+        (Some(blocked), Some(radios)) => blocked.and(radios),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -719,16 +731,16 @@ pub fn connect_plan<'a>(ssid: &'a str, profile: Option<&'a str>, password: Optio
     }
 }
 
-pub type Settings<'a> = HashMap<&'static str, HashMap<&'static str, Value<'a>>>;
+pub type Settings<'a> = HashMap<&'static str, HashMap<&'static str, Variant<'a>>>;
 
 #[must_use]
 pub fn wireless_settings<'a>(ssid: &'a str, psk: &'a str, infer_security: bool) -> Settings<'a> {
-    let mut security = HashMap::from([("psk", Value::from(psk))]);
+    let mut security = HashMap::from([("psk", Variant::from(psk))]);
     if !infer_security {
-        security.insert("key-mgmt", Value::from("wpa-psk"));
+        security.insert("key-mgmt", Variant::from("wpa-psk"));
     }
     HashMap::from([
-        ("802-11-wireless", HashMap::from([("ssid", Value::from(ssid.as_bytes()))])),
+        ("802-11-wireless", HashMap::from([("ssid", Variant::from(ssid.as_bytes()))])),
         ("802-11-wireless-security", security),
     ])
 }
@@ -783,7 +795,7 @@ impl From<zbus::Error> for Failure {
 }
 
 fn proxy<'a>(bus: &Connection, path: &'a OwnedObjectPath, interface: &'static str) -> zbus::Result<Proxy<'a>> {
-    zbus::blocking::proxy::Builder::new(bus)
+    glide_bus::proxy::Builder::new(bus)
         .destination(NM)?
         .path(path.as_str())?
         .interface(interface)?
@@ -829,12 +841,12 @@ fn root_path() -> OwnedObjectPath {
 pub fn hidden_settings<'a>(ssid: &'a str, psk: Option<&'a str>) -> Settings<'a> {
     let mut settings = HashMap::from([(
         "802-11-wireless",
-        HashMap::from([("ssid", Value::from(ssid.as_bytes())), ("hidden", Value::from(true))]),
+        HashMap::from([("ssid", Variant::from(ssid.as_bytes())), ("hidden", Variant::from(true))]),
     )]);
     if let Some(psk) = psk {
         settings.insert(
             "802-11-wireless-security",
-            HashMap::from([("key-mgmt", Value::from("wpa-psk")), ("psk", Value::from(psk))]),
+            HashMap::from([("key-mgmt", Variant::from("wpa-psk")), ("psk", Variant::from(psk))]),
         );
     }
     settings
@@ -846,24 +858,24 @@ pub fn hotspot_settings<'a>(ssid: &'a str, psk: &'a str) -> Settings<'a> {
         (
             "connection",
             HashMap::from([
-                ("id", Value::from(HOTSPOT_NAME)),
-                ("type", Value::from(WIFI_KIND)),
-                ("autoconnect", Value::from(false)),
+                ("id", Variant::from(HOTSPOT_NAME)),
+                ("type", Variant::from(WIFI_KIND)),
+                ("autoconnect", Variant::from(false)),
             ]),
         ),
-        ("802-11-wireless", HashMap::from([("ssid", Value::from(ssid.as_bytes())), ("mode", Value::from("ap"))])),
+        ("802-11-wireless", HashMap::from([("ssid", Variant::from(ssid.as_bytes())), ("mode", Variant::from("ap"))])),
         (
             "802-11-wireless-security",
             HashMap::from([
-                ("key-mgmt", Value::from("wpa-psk")),
-                ("psk", Value::from(psk)),
-                ("proto", Value::from(vec!["rsn"])),
-                ("pairwise", Value::from(vec!["ccmp"])),
-                ("group", Value::from(vec!["ccmp"])),
+                ("key-mgmt", Variant::from("wpa-psk")),
+                ("psk", Variant::from(psk)),
+                ("proto", Variant::from(vec!["rsn"])),
+                ("pairwise", Variant::from(vec!["ccmp"])),
+                ("group", Variant::from(vec!["ccmp"])),
             ]),
         ),
-        ("ipv4", HashMap::from([("method", Value::from("shared"))])),
-        ("ipv6", HashMap::from([("method", Value::from("ignore"))])),
+        ("ipv4", HashMap::from([("method", Variant::from("shared"))])),
+        ("ipv6", HashMap::from([("method", Variant::from("ignore"))])),
     ])
 }
 
@@ -1108,4 +1120,18 @@ pub(crate) fn write_proxy(settings: &ProxySettings) -> Result<String, String> {
         super::gsettings::set(&schema, key, &value)?;
     }
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::airplane_result;
+
+    #[test]
+    fn airplane_mode_reports_the_tool_that_failed() {
+        let (done, failed) = (|| Ok(String::new()), || Err("no".to_string()));
+        assert!(airplane_result(Some(done()), Some(failed())).is_err());
+        assert!(airplane_result(Some(failed()), Some(done())).is_err());
+        assert!(airplane_result(None, Some(done())).is_ok());
+        assert!(airplane_result(None, None).is_err());
+    }
 }

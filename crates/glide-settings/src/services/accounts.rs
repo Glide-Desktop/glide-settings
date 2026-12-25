@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use zbus::blocking::{Connection, Proxy};
+use glide_bus::{Connection, Proxy, block_on, error_reply};
+use zbus::OwnedObjectPath;
 use zbus::proxy::MethodFlags;
-use zbus::zvariant::OwnedObjectPath;
 
 use super::run;
 
@@ -124,7 +124,7 @@ pub fn parse_timestamp(text: &str, zone: &super::tz::Zone) -> Option<i64> {
 }
 
 fn user_proxy<'a>(bus: &'a Connection, path: &'a str) -> zbus::Result<Proxy<'a>> {
-    zbus::blocking::proxy::Builder::new(bus)
+    glide_bus::proxy::Builder::new(bus)
         .destination(ACCOUNTS)?
         .path(path)?
         .interface(USER)?
@@ -244,30 +244,31 @@ pub fn read() -> UsersState {
     }
 }
 
-fn describe(err: zbus::Error) -> String {
-    match err {
-        zbus::Error::MethodError(name, message, _) => {
-            let detail = message.unwrap_or_default();
-            if name.as_str().ends_with("PermissionDenied") || name.as_str().contains("NotAuthorized") {
+fn describe(err: &zbus::Error) -> String {
+    match error_reply(err) {
+        Some((name, detail)) => {
+            let detail = detail.unwrap_or_default();
+            if name.ends_with("PermissionDenied") || name.contains("NotAuthorized") {
                 format!("Permission denied. {detail}").trim().to_string()
             } else {
                 format!("{detail} ({name})")
             }
         }
-        other => format!("AccountsService: {other}"),
+        None => format!("AccountsService: {err}"),
     }
 }
 
 fn call_user_with<B>(path: &str, method: &str, body: &B) -> Result<String, String>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
+    B: serde::Serialize + zbus::DynamicType,
 {
     let result = (|| -> zbus::Result<()> {
         let bus = Connection::system()?;
         let user = user_proxy(&bus, path)?;
-        user.call_with_flags::<_, _, ()>(method, MethodFlags::AllowInteractiveAuth.into(), body).map(|_| ())
+        block_on(user.inner().call_with_flags::<_, _, ()>(method, MethodFlags::ALLOW_INTERACTIVE_AUTH, body))
+            .map(|_| ())
     })();
-    result.map(|()| String::new()).map_err(describe)
+    result.map(|()| String::new()).map_err(|err| describe(&err))
 }
 
 fn call_user(path: &str, method: &str, argument: &str) -> Result<String, String> {
@@ -276,15 +277,15 @@ fn call_user(path: &str, method: &str, argument: &str) -> Result<String, String>
 
 fn call_manager<B, R>(method: &str, body: &B) -> Result<R, String>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
-    R: serde::de::DeserializeOwned + zbus::zvariant::Type,
+    B: serde::Serialize + zbus::DynamicType,
+    R: serde::de::DeserializeOwned + zbus::Type,
 {
     let result = (|| -> zbus::Result<Option<R>> {
         let bus = Connection::system()?;
         let manager = Proxy::new(&bus, ACCOUNTS, ACCOUNTS_PATH, ACCOUNTS)?;
-        manager.call_with_flags::<_, _, R>(method, MethodFlags::AllowInteractiveAuth.into(), body)
+        block_on(manager.inner().call_with_flags::<_, _, R>(method, MethodFlags::ALLOW_INTERACTIVE_AUTH, body))
     })();
-    result.map_err(describe)?.ok_or_else(|| format!("AccountsService: {method} returned nothing"))
+    result.map_err(|err| describe(&err))?.ok_or_else(|| format!("AccountsService: {method} returned nothing"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

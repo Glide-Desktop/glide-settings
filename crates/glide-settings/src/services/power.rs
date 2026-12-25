@@ -235,10 +235,10 @@ pub fn pick_charge_limit(devices: Vec<UpowerDevice>) -> Option<ChargeLimit> {
 const UPOWER: &str = "org.freedesktop.UPower";
 
 fn read_upower_devices() -> Option<Vec<UpowerDevice>> {
-    use zbus::blocking::{Connection, Proxy};
+    use glide_bus::{Connection, Proxy};
     let bus = Connection::system().ok()?;
     let manager = Proxy::new(&bus, UPOWER, "/org/freedesktop/UPower", UPOWER).ok()?;
-    let paths: Vec<zbus::zvariant::OwnedObjectPath> = manager.call("EnumerateDevices", &()).ok()?;
+    let paths: Vec<zbus::OwnedObjectPath> = manager.call("EnumerateDevices", &()).ok()?;
     let devices = paths
         .into_iter()
         .filter_map(|path| {
@@ -260,8 +260,8 @@ fn read_upower_devices() -> Option<Vec<UpowerDevice>> {
 }
 
 pub fn set_charge_limit(path: &str, enabled: bool) -> Result<String, String> {
-    let bus = zbus::blocking::Connection::system().map_err(|err| err.to_string())?;
-    let device = zbus::blocking::Proxy::new(&bus, UPOWER, path.to_string(), "org.freedesktop.UPower.Device")
+    let bus = glide_bus::Connection::system().map_err(|err| err.to_string())?;
+    let device = glide_bus::Proxy::new(&bus, UPOWER, path.to_string(), "org.freedesktop.UPower.Device")
         .map_err(|err| err.to_string())?;
     super::timedate::authorized_call(&device, "EnableChargeThreshold", &(enabled,)).map(|()| String::new())
 }
