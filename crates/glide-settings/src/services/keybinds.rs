@@ -88,6 +88,7 @@ pub(crate) const NAMED_ACTIONS: &[&str] = &[
     "toggle-launcher",
     "run-command",
     "emoji-picker",
+    "toggle-clipboard",
     "terminal",
     "screenshot",
     "screenshot-screen",
@@ -180,6 +181,7 @@ impl Action {
                 "toggle-launcher"
                 | "run-command"
                 | "emoji-picker"
+                | "toggle-clipboard"
                 | "terminal"
                 | "screenshot"
                 | "screenshot-screen"

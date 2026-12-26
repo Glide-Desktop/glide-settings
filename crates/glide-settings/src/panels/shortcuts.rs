@@ -53,6 +53,7 @@ mod tr {
         TileRight => "Fill the right half", "Зайняти праву половину";
         TileMaximize => "Fill the screen", "Розгорнути на весь екран";
         EmojiPicker => "Insert an emoji", "Вставити емодзі";
+        ClipboardHistory => "Clipboard history", "Історія буфера обміну";
         TileTopLeft => "Fill the top-left quarter", "Зайняти верхню ліву чверть";
         TileTopRight => "Fill the top-right quarter", "Зайняти верхню праву чверть";
         TileBottomLeft => "Fill the bottom-left quarter", "Зайняти нижню ліву чверть";
@@ -593,6 +594,7 @@ fn named_label(name: &str) -> Option<tr::Key> {
         "tile-maximize" => tr::Key::TileMaximize,
         "tile-restore" => tr::Key::TileRestore,
         "emoji-picker" => tr::Key::EmojiPicker,
+        "toggle-clipboard" => tr::Key::ClipboardHistory,
         "tile-top-left" => tr::Key::TileTopLeft,
         "tile-top-right" => tr::Key::TileTopRight,
         "tile-bottom-left" => tr::Key::TileBottomLeft,
