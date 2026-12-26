@@ -256,20 +256,22 @@ pub(crate) fn read_usage() -> (bool, Usage) {
 }
 
 #[must_use]
+pub(crate) fn read_live() -> PrivacyState {
+    let (pipewire, usage) = read_usage();
+    PrivacyState { loaded: true, usage, pipewire, permissions: read_permissions(), ..PrivacyState::default() }
+}
+
+#[must_use]
 pub fn read() -> PrivacyState {
     let snapshot = Snapshot::read(&[PRIVACY]);
-    let (pipewire, usage) = read_usage();
     PrivacyState {
-        loaded: true,
         gsettings: snapshot.has_schema(PRIVACY),
         remember_recent: snapshot.bool(PRIVACY, "remember-recent-files").unwrap_or(true),
         recent_max_age: snapshot.int(PRIVACY, "recent-files-max-age").unwrap_or(-1),
         recent: recent_footprint(),
         trash: trash_footprint(),
         thumbnails: thumbnail_footprint(),
-        usage,
-        pipewire,
-        permissions: read_permissions(),
+        ..read_live()
     }
 }
 

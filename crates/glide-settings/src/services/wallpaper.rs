@@ -1,8 +1,13 @@
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub(crate) const THUMB_WIDTH: u32 = 320;
 pub(crate) const MAX_PER_SOURCE: usize = 256;
 pub(crate) const MAX_PER_ROOT: usize = 64;
+const PROGRESS: Duration = Duration::from_millis(250);
 pub(crate) const SOLID_SIZE: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,39 +320,91 @@ pub fn discover(current: Option<&Path>) -> Vec<(PathBuf, Source)> {
         .collect()
 }
 
-fn thumbnail_of(image: &image::DynamicImage, path: PathBuf, source: Source) -> Option<Thumbnail> {
+fn shrink(image: &image::DynamicImage) -> Option<image::RgbaImage> {
     let height = (u64::from(THUMB_WIDTH) * u64::from(image.height()) / u64::from(image.width().max(1)))
         .clamp(1, u64::from(THUMB_WIDTH));
     let height = u32::try_from(height).ok()?;
-    let small = image.resize_to_fill(THUMB_WIDTH, height, image::imageops::FilterType::Triangle).into_rgba8();
-    let (width, height) = small.dimensions();
-    Some(Thumbnail {
-        path,
-        handle: iced::widget::image::Handle::from_rgba(width, height, small.into_raw()),
-        source,
-        width: image.width(),
-        height: image.height(),
-    })
+    Some(image.resize_to_fill(THUMB_WIDTH, height, image::imageops::FilterType::Triangle).into_rgba8())
 }
 
-#[must_use]
-pub(crate) fn thumbnail_from(path: &Path, source: Source) -> Option<Thumbnail> {
-    thumbnail_of(&decode_limited(path)?, path.to_path_buf(), source)
+fn thumbnail_with(small: image::RgbaImage, path: PathBuf, source: Source, (width, height): (u32, u32)) -> Thumbnail {
+    let (small_width, small_height) = small.dimensions();
+    let handle = iced::widget::image::Handle::from_rgba(small_width, small_height, small.into_raw());
+    Thumbnail { path, handle, source, width, height }
 }
 
-fn decode_limited(path: &Path) -> Option<image::DynamicImage> {
+fn thumbnail_of(image: &image::DynamicImage, path: PathBuf, source: Source) -> Option<Thumbnail> {
+    Some(thumbnail_with(shrink(image)?, path, source, (image.width(), image.height())))
+}
+
+struct Cache {
+    dir: PathBuf,
+    known: HashMap<u64, (u32, u32)>,
+}
+
+fn cache_key(path: &Path) -> Option<u64> {
+    let file = std::fs::metadata(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    (path, file.mtime(), file.mtime_nsec(), file.size()).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+fn parse_cached(name: &str) -> Option<(u64, (u32, u32))> {
+    let (key, size) = name.strip_suffix(".png")?.split_once('-')?;
+    let (width, height) = size.split_once('x')?;
+    Some((u64::from_str_radix(key, 16).ok()?, (width.parse().ok()?, height.parse().ok()?)))
+}
+
+impl Cache {
+    fn open(dir: PathBuf) -> Option<Self> {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+        let entries = std::fs::read_dir(&dir).ok()?;
+        let known = entries.filter_map(|entry| parse_cached(entry.ok()?.file_name().to_str()?)).collect();
+        Some(Self { dir, known })
+    }
+
+    fn file(&self, key: u64, (width, height): (u32, u32)) -> PathBuf {
+        self.dir.join(format!("{key:016x}-{width}x{height}.png"))
+    }
+
+    fn thumbnail(&self, path: &Path, source: Source) -> Option<Thumbnail> {
+        let key = cache_key(path)?;
+        if let Some(&size) = self.known.get(&key)
+            && let Some(small) = decode_limited(&self.file(key, size))
+        {
+            return Some(thumbnail_with(small.into_rgba8(), path.to_path_buf(), source, size));
+        }
+        let image = decode_limited(path)?;
+        let (small, size) = (shrink(&image)?, (image.width(), image.height()));
+        let _ = small.save(self.file(key, size));
+        Some(thumbnail_with(small, path.to_path_buf(), source, size))
+    }
+
+    fn prune(&self, paths: &[(PathBuf, Source)]) {
+        let used: HashSet<u64> = paths.iter().filter_map(|(path, _)| cache_key(path)).collect();
+        for (&key, &size) in self.known.iter().filter(|(key, _)| !used.contains(key)) {
+            let _ = std::fs::remove_file(self.file(key, size));
+        }
+    }
+}
+
+pub(crate) fn limited_reader(path: &Path) -> Option<image::ImageReader<std::io::BufReader<std::fs::File>>> {
     let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(512 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().ok()
+    Some(reader)
+}
+
+fn decode_limited(path: &Path) -> Option<image::DynamicImage> {
+    limited_reader(path)?.decode().ok()
 }
 
 #[must_use]
 pub fn thumbnail(path: &Path) -> Option<Thumbnail> {
-    thumbnail_from(path, Source::Yours)
+    thumbnail_of(&decode_limited(path)?, path.to_path_buf(), Source::Yours)
 }
 
 #[must_use]
@@ -359,21 +416,34 @@ pub fn builtin() -> Option<Thumbnail> {
     )
 }
 
-#[must_use]
-pub(crate) fn gallery(current: Option<&Path>) -> Gallery {
-    Gallery { builtin: builtin(), items: load(current) }
+pub(crate) fn gallery(current: Option<&Path>, mut progress: impl FnMut(Gallery)) -> Gallery {
+    let builtin = builtin();
+    let cache = glide_config::cache_home().and_then(|dir| Cache::open(dir.join("glide/wallpapers")));
+    let items = load(&discover(current), cache.as_ref(), |items| {
+        progress(Gallery { builtin: builtin.clone(), items: items.to_vec() });
+    });
+    Gallery { builtin, items }
 }
 
-#[must_use]
-pub fn load(current: Option<&Path>) -> Vec<Thumbnail> {
-    let paths = discover(current);
+fn load(paths: &[(PathBuf, Source)], cache: Option<&Cache>, mut progress: impl FnMut(&[Thumbnail])) -> Vec<Thumbnail> {
+    let one = |path: &Path, source| match cache {
+        Some(cache) => cache.thumbnail(path, source),
+        None => thumbnail_of(&decode_limited(path)?, path.to_path_buf(), source),
+    };
     let mut thumbnails = Vec::with_capacity(paths.len());
+    let mut shown = Instant::now();
     for chunk in paths.chunks(4) {
         std::thread::scope(|scope| {
-            let jobs: Vec<_> =
-                chunk.iter().map(|(path, source)| scope.spawn(move || thumbnail_from(path, *source))).collect();
+            let jobs: Vec<_> = chunk.iter().map(|(path, source)| scope.spawn(|| one(path, *source))).collect();
             thumbnails.extend(jobs.into_iter().filter_map(|job| job.join().ok().flatten()));
         });
+        if shown.elapsed() >= PROGRESS {
+            progress(&thumbnails);
+            shown = Instant::now();
+        }
+    }
+    if let Some(cache) = cache {
+        cache.prune(paths);
     }
     thumbnails
 }
@@ -565,5 +635,28 @@ mod tests {
         assert_eq!(root1_count, MAX_PER_ROOT);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnails_are_kept_until_the_picture_changes_or_goes() {
+        let root = std::env::temp_dir().join(format!("glide-settings-thumbnails-{}", std::process::id()));
+        let picture = root.join("a.png");
+        std::fs::create_dir_all(&root).expect("folder");
+        image::RgbImage::new(640, 400).save(&picture).expect("picture");
+        let paths = [(picture.clone(), Source::Yours)];
+        let open = || Cache::open(root.join("cache")).expect("cache");
+        let size = |cache: &Cache| {
+            let found = load(&paths, Some(cache), |_| {});
+            (found[0].width, found[0].height)
+        };
+        assert_eq!(size(&open()), (640, 400));
+        let stored = open();
+        let (&key, &known) = stored.known.iter().next().expect("stored");
+        std::fs::rename(stored.file(key, known), stored.file(key, (7, 5))).expect("renamed");
+        assert_eq!(size(&open()), (7, 5));
+        image::RgbImage::new(800, 400).save(&picture).expect("changed");
+        assert_eq!(size(&open()), (800, 400));
+        assert_eq!(open().known.into_values().collect::<Vec<_>>(), [(800, 400)]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

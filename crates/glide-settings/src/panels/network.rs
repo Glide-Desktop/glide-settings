@@ -1,11 +1,14 @@
+use std::time::Duration;
+
 use glide_sdk::widget::{self as sdk, Fact};
 use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Task};
+use iced::{Alignment, Element, Subscription, Task};
 
 use super::common::{Choice, error_banner, switch_row};
 use super::{Category, Ctx, Pane};
 use crate::i18n::{Key as K, Lang};
 use crate::icons::Icon;
+use crate::services::bus::{self, Follow};
 use crate::services::config::ConfigStore;
 use crate::services::network::{
     self, AccessPoint, Band, Details, Metered, NetworkState, ProxyMode, ProxySettings, Rescan, Secret,
@@ -122,6 +125,8 @@ enum Prompt {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, NetworkState),
+    Listed(u64, NetworkState),
+    Followed(Follow),
     DetailsLoaded(u64, Details),
     PreferredNetworks(bool),
     MovePreferred(usize, bool),
@@ -131,6 +136,7 @@ pub enum Msg {
     ToggleDetails,
     Connect(String),
     Setup,
+    EditorClosed(Option<Result<String, String>>),
     Cancel,
     Password(Secret),
     TogglePasswordShown,
@@ -211,7 +217,7 @@ impl Pane for Page {
         "політ",
         "проксі",
     ];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(5));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         if self.loaded || self.jobs.loading {
@@ -238,15 +244,34 @@ impl Pane for Page {
         Page::view(self, &c, config.bool_or("general", PREFERRED_KEY, true))
     }
 
-    fn tick(&mut self, c: Ctx) -> Task<Msg> {
-        let due = c.focused && scan_due(self.scanned_at, std::time::Instant::now(), self.state.on_battery);
-        self.refresh(if due { Rescan::Request } else { Rescan::No })
+    fn tick(&mut self, _c: Ctx) -> Task<Msg> {
+        let rescan = self.rescan();
+        if !self.state.available {
+            return self.refresh(rescan);
+        }
+        let Some(generation) = self.start_reading(rescan) else { return Task::none() };
+        let state = self.state.clone();
+        Task::perform(blocking(move || network::read_list(state, rescan)), move |state| {
+            Msg::Listed(generation, state.unwrap_or_default())
+        })
+    }
+
+    fn resume(&mut self, _c: Ctx) -> Task<Msg> {
+        Task::none()
+    }
+
+    fn sidebar_status(&self, c: Ctx) -> Option<String> {
+        self.loaded.then(|| super::home::network_status(&c, &self.state).unwrap_or_default())
+    }
+
+    fn changes(&self) -> Subscription<Msg> {
+        bus::changes(network::CHANGES).map(Msg::Followed)
     }
 }
 
-const SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(4);
-const SCAN_EVERY_ON_BATTERY: std::time::Duration = std::time::Duration::from_secs(8);
-const TICK_SLACK: std::time::Duration = std::time::Duration::from_millis(500);
+const SCAN_EVERY: Duration = Duration::from_secs(15);
+const SCAN_EVERY_ON_BATTERY: Duration = Duration::from_secs(30);
+const TICK_SLACK: Duration = Duration::from_millis(500);
 
 fn scan_due(scanned_at: Option<std::time::Instant>, now: std::time::Instant, on_battery: bool) -> bool {
     let every = if on_battery { SCAN_EVERY_ON_BATTERY } else { SCAN_EVERY };
@@ -254,11 +279,24 @@ fn scan_due(scanned_at: Option<std::time::Instant>, now: std::time::Instant, on_
 }
 
 impl Page {
-    fn refresh(&mut self, rescan: Rescan) -> Task<Msg> {
-        let Some(generation) = self.jobs.start_loading() else { return Task::none() };
+    fn rescan(&self) -> Rescan {
+        if scan_due(self.scanned_at, std::time::Instant::now(), self.state.on_battery) {
+            Rescan::Request
+        } else {
+            Rescan::No
+        }
+    }
+
+    fn start_reading(&mut self, rescan: Rescan) -> Option<u64> {
+        let generation = self.jobs.start_loading()?;
         if rescan == Rescan::Request {
             self.scanned_at = Some(std::time::Instant::now());
         }
+        Some(generation)
+    }
+
+    fn refresh(&mut self, rescan: Rescan) -> Task<Msg> {
+        let Some(generation) = self.start_reading(rescan) else { return Task::none() };
         Task::perform(blocking(move || network::read(rescan)), move |state| {
             Msg::Loaded(generation, state.unwrap_or_default())
         })
@@ -324,13 +362,19 @@ impl Page {
 
     #[allow(clippy::too_many_lines)] // One arm per message keeps the panel's state machine in one place
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let listed = matches!(msg, Msg::Listed(..));
         match msg {
-            Msg::Loaded(generation, _) if !self.jobs.generation.is_current(generation) => {}
-            Msg::Loaded(_, state) => {
+            Msg::Followed(change) => {
+                if self.jobs.follow(change) {
+                    return self.refresh(self.rescan());
+                }
+            }
+            Msg::Loaded(generation, _) | Msg::Listed(generation, _) if !self.jobs.generation.is_current(generation) => {
+            }
+            Msg::Loaded(_, state) | Msg::Listed(_, state) => {
                 let before = self.state.active().map(|point| point.ssid.clone());
                 self.networks_read_at = state.wifi_list_read.then(std::time::Instant::now);
                 self.state = state;
-                self.jobs.loading = false;
                 self.loaded = true;
                 if before.as_deref() != self.state.active().map(|point| point.ssid.as_str()) {
                     self.reset_details();
@@ -340,7 +384,12 @@ impl Page {
                 {
                     self.prompt = None;
                 }
-                return self.load_details();
+                if self.jobs.loaded() {
+                    return self.refresh(Rescan::No);
+                }
+                if !listed || self.details.is_none() {
+                    return self.load_details();
+                }
             }
             Msg::DetailsLoaded(generation, _) if !self.details_generation.is_current(generation) => {}
             Msg::DetailsLoaded(_, details) => {
@@ -372,7 +421,16 @@ impl Page {
                 self.prompt = None;
                 return self.run(Some(ssid), move || network::connect(&point.ssid, point.profile.as_deref(), None));
             }
-            Msg::Setup => return self.run(None, network::open_connection_editor),
+            Msg::Setup => {
+                self.jobs.error = None;
+                return Task::perform(blocking(network::open_connection_editor), Msg::EditorClosed);
+            }
+            Msg::EditorClosed(result) => {
+                if let Some(Err(err)) = result {
+                    self.jobs.error = Some(err);
+                }
+                return self.refresh(Rescan::No);
+            }
             Msg::Cancel => self.prompt = None,
             Msg::Password(password) => self.password = password,
             Msg::TogglePasswordShown => self.password_shown = !self.password_shown,
@@ -992,13 +1050,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_page_asks_for_a_scan_every_tick_on_mains_and_every_other_on_battery() {
+    fn the_page_asks_for_a_scan_every_third_tick_on_mains_and_every_sixth_on_battery() {
         let start = std::time::Instant::now();
-        let tick = |n: u32| start + std::time::Duration::from_millis(3990) * n;
+        let tick = |n: u32| start + std::time::Duration::from_millis(4990) * n;
         assert!(scan_due(None, start, false), "opening the page scans at once");
-        assert!(scan_due(Some(start), tick(1), false), "a tick that lands a hair early still scans");
-        assert!(!scan_due(Some(start), tick(1), true));
-        assert!(scan_due(Some(start), tick(2), true));
+        assert!(!scan_due(Some(start), tick(2), false));
+        assert!(scan_due(Some(start), tick(3), false), "a tick that lands a hair early still scans");
+        assert!(!scan_due(Some(start), tick(5), true));
+        assert!(scan_due(Some(start), tick(6), true));
+    }
+
+    #[test]
+    fn the_page_keeps_working_while_the_connection_editor_is_open() {
+        let mut page = Page::default();
+        let _ = page.update(Msg::Setup);
+        assert_eq!(page.jobs.pending, 0);
+        let _ = page.refresh(Rescan::No);
+        assert!(page.jobs.loading);
+        let _ = page.update(Msg::EditorClosed(Some(Err("no editor".into()))));
+        assert_eq!(page.jobs.error.as_deref(), Some("no editor"));
     }
 
     #[test]

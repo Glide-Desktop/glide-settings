@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::text;
 use iced::widget::{column, row};
@@ -105,6 +107,7 @@ pub struct Snapshot {
     pub system: SystemLocale,
     pub installed: Vec<String>,
     pub formats: Vec<Formats>,
+    pub choices: Vec<LocaleChoice>,
     pub zone: Option<Zone>,
     pub bus: bool,
 }
@@ -140,7 +143,16 @@ fn load() -> Snapshot {
     }
     installed.sort();
     let formats = locale::all_formats(&installed);
-    Snapshot { bus: glide_bus::Connection::system().is_ok(), system, installed, formats, zone: Some(Zone::system()) }
+    let mut snapshot = Snapshot {
+        bus: crate::services::bus::system().is_ok(),
+        system,
+        installed,
+        formats,
+        choices: Vec::new(),
+        zone: Some(Zone::system()),
+    };
+    snapshot.choices = snapshot.name_choices();
+    snapshot
 }
 
 impl Snapshot {
@@ -151,20 +163,19 @@ impl Snapshot {
     }
 
     #[must_use]
-    pub fn label(&self, code: &str) -> String {
-        let name = locale::display_name(self.formats_for(code), code);
-        let shared = self
-            .installed
-            .iter()
-            .filter(|other| locale::display_name(self.formats_for(other), other) == name)
-            .nth(1)
-            .is_some();
-        if shared && name != code { format!("{name} · {code}") } else { name }
-    }
-
-    #[must_use]
-    pub fn choices(&self) -> Vec<LocaleChoice> {
-        self.installed.iter().map(|code| LocaleChoice { code: Some(code.clone()), label: self.label(code) }).collect()
+    pub fn name_choices(&self) -> Vec<LocaleChoice> {
+        let names: Vec<String> =
+            self.installed.iter().map(|code| locale::display_name(self.formats_for(code), code)).collect();
+        let mut shared: HashMap<&str, usize> = HashMap::new();
+        for name in &names {
+            *shared.entry(name).or_default() += 1;
+        }
+        let label = |(code, name): (&String, &String)| {
+            let label =
+                if shared[name.as_str()] > 1 && name != code { format!("{name} · {code}") } else { name.clone() };
+            LocaleChoice { code: Some(code.clone()), label }
+        };
+        self.installed.iter().zip(&names).map(label).collect()
     }
 
     #[must_use]
@@ -319,7 +330,7 @@ impl Page {
     fn language_group<'a>(&'a self, c: &Ctx, config: &'a ConfigStore, snapshot: &'a Snapshot) -> Element<'a, Msg> {
         let t = c.theme;
         let (options, current) = LangChoice::options(config);
-        let choices = snapshot.choices();
+        let choices = snapshot.choices.clone();
         let selected = find_choice(&choices, snapshot.system.lang());
         let editable = snapshot.bus && !self.busy && !choices.is_empty();
         Group::new(t)
@@ -342,12 +353,12 @@ impl Page {
     fn formats_group<'a>(&'a self, c: &Ctx, snapshot: &'a Snapshot) -> Element<'a, Msg> {
         let t = c.theme;
         let editable = snapshot.bus && !self.busy && !snapshot.installed.is_empty();
-        let choices = snapshot.choices();
+        let choices = &snapshot.choices;
         let unset = |key: T| LocaleChoice { code: None, label: c.t(key).to_string() };
         let with_unset = |first: LocaleChoice| -> Vec<LocaleChoice> {
             std::iter::once(first).chain(choices.iter().cloned()).collect()
         };
-        let (region_options, region_selected) = match snapshot.region().and_then(|code| find_choice(&choices, &code)) {
+        let (region_options, region_selected) = match snapshot.region().and_then(|code| find_choice(choices, &code)) {
             Some(selected) => (choices.clone(), selected),
             None => (with_unset(unset(T::Mixed)), unset(T::Mixed)),
         };
@@ -359,8 +370,10 @@ impl Page {
         let category_rows = FORMAT_CATEGORIES.iter().map(|&category| {
             let options = with_unset(unset(T::SameAsLanguage));
             let selected = match snapshot.system.get(category) {
-                Some(code) => find_choice(&options, code)
-                    .unwrap_or_else(|| LocaleChoice { code: Some(code.to_string()), label: snapshot.label(code) }),
+                Some(code) => find_choice(&options, code).unwrap_or_else(|| LocaleChoice {
+                    code: Some(code.to_string()),
+                    label: locale::display_name(snapshot.formats_for(code), code),
+                }),
                 None => unset(T::SameAsLanguage),
             };
             Row::new(t, c.t(category_key(category)))
@@ -378,7 +391,8 @@ impl Page {
 }
 
 fn find_choice(choices: &[LocaleChoice], code: &str) -> Option<LocaleChoice> {
-    choices.iter().find(|choice| choice.code.as_deref() == Some(code)).cloned()
+    let code = locale::normalise(code);
+    choices.iter().find(|choice| choice.code.as_deref() == Some(code.as_str())).cloned()
 }
 
 fn picker<'a>(
@@ -398,12 +412,12 @@ const fn category_key(category: &str) -> T {
     }
 }
 
-fn now_parts(snapshot: &Snapshot) -> (tz::Civil, String) {
+fn now_parts(snapshot: &Snapshot) -> (tz::Civil, tz::LocalType) {
     let now = tz::now();
-    snapshot
-        .zone
-        .as_ref()
-        .map_or_else(|| (tz::civil(now), String::from("UTC")), |zone| (zone.local(now), zone.at(now).abbr))
+    snapshot.zone.as_ref().map_or_else(
+        || (tz::civil(now), tz::LocalType { offset: 0, dst: false, abbr: String::from("UTC") }),
+        |zone| (zone.local(now), zone.at(now)),
+    )
 }
 
 fn category_sample(c: &Ctx, snapshot: &Snapshot, category: &str) -> String {

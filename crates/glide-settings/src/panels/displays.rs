@@ -8,7 +8,7 @@ use toml_edit::Table;
 use super::{Ctx, PageEvent, Pane};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
-use crate::services::config::ConfigStore;
+use crate::services::config::{ConfigStore, Monitor};
 use crate::services::display::{self, DisplayState, SCALES};
 use crate::services::run::{Debounce, Generation, blocking};
 use crate::theme;
@@ -61,7 +61,7 @@ pub(crate) const CONFIRM_SECONDS: u8 = 15;
 
 #[derive(Debug, Clone)]
 struct Snapshot {
-    outputs: Vec<(String, Option<Table>)>,
+    outputs: Vec<(Monitor, Option<Table>)>,
     arrangement: Option<String>,
 }
 
@@ -102,17 +102,23 @@ struct Guard {
 }
 
 impl Guard {
-    fn capture(config: &ConfigStore, names: &[String]) -> Snapshot {
+    fn capture(config: &ConfigStore, monitors: Vec<Monitor>) -> Snapshot {
         Snapshot {
-            outputs: names.iter().map(|name| (name.clone(), config.output_snapshot(name))).collect(),
+            outputs: monitors
+                .into_iter()
+                .map(|monitor| {
+                    let table = config.output_snapshot(&monitor);
+                    (monitor, table)
+                })
+                .collect(),
             arrangement: config.optional_str(DISPLAYS, ARRANGEMENT),
         }
     }
 
     fn changed(before: &Snapshot, config: &ConfigStore) -> bool {
         before.arrangement != config.optional_str(DISPLAYS, ARRANGEMENT)
-            || before.outputs.iter().any(|(name, table)| {
-                config.output_snapshot(name).map(|t| t.to_string()) != table.as_ref().map(ToString::to_string)
+            || before.outputs.iter().any(|(monitor, table)| {
+                config.output_snapshot(monitor).map(|t| t.to_string()) != table.as_ref().map(ToString::to_string)
             })
     }
 
@@ -147,8 +153,8 @@ impl Guard {
 
     fn revert(&mut self, config: &mut ConfigStore) {
         if let Some((snapshot, _)) = self.pending.take() {
-            for (name, table) in &snapshot.outputs {
-                config.restore_output(name, table.as_ref());
+            for (monitor, table) in &snapshot.outputs {
+                config.restore_output(monitor, table.as_ref());
             }
             config.set_optional_str(DISPLAYS, ARRANGEMENT, snapshot.arrangement.as_deref());
         }
@@ -304,8 +310,8 @@ impl Page {
             Msg::Scale(scale) => {
                 let before = self.capture(config);
                 if let Some(output) = self.state.outputs.get_mut(self.selected) {
-                    config.set_output_scale(&output.name, scale);
-                    config.tag_output(&output.name, &output.make, &output.model);
+                    config.set_output_scale(&*output, scale);
+                    config.tag_output(&*output);
                     if !self.state.live {
                         output.scale = scale;
                     }
@@ -315,16 +321,16 @@ impl Page {
             Msg::Rotate(degrees) => {
                 let before = self.capture(config);
                 if let Some(output) = self.state.outputs.get(self.selected) {
-                    config.set_output_rotation(&output.name, degrees);
-                    config.tag_output(&output.name, &output.make, &output.model);
+                    config.set_output_rotation(output, degrees);
+                    config.tag_output(output);
                 }
                 return self.guard_change(before, config);
             }
             Msg::Mode(choice) => {
                 let before = self.capture(config);
                 if let Some(output) = self.state.outputs.get(self.selected) {
-                    config.set_output_mode(&output.name, choice.key.as_deref());
-                    config.tag_output(&output.name, &output.make, &output.model);
+                    config.set_output_mode(output, choice.key.as_deref());
+                    config.tag_output(output);
                 }
                 return self.guard_change(before, config);
             }
@@ -376,8 +382,7 @@ impl Page {
     }
 
     fn capture(&self, config: &ConfigStore) -> Snapshot {
-        let names: Vec<String> = self.state.outputs.iter().map(|output| output.name.clone()).collect();
-        Guard::capture(config, &names)
+        Guard::capture(config, self.state.outputs.iter().map(Monitor::from).collect())
     }
 
     pub(crate) fn abandon(&mut self, config: &mut ConfigStore) -> bool {
@@ -421,9 +426,14 @@ impl Page {
                 }
             }
         }
-        config.set_output_positions(&positions);
+        let placed: Vec<(Monitor, i64, i64)> = order
+            .iter()
+            .zip(positions)
+            .map(|(index, (_, x, y))| (Monitor::from(&self.state.outputs[*index]), x, y))
+            .collect();
+        config.set_output_positions(&placed);
         for output in &self.state.outputs {
-            config.tag_output(&output.name, &output.make, &output.model);
+            config.tag_output(output);
         }
     }
 
@@ -431,7 +441,7 @@ impl Page {
         let Some(output) = self.state.outputs.get(index) else {
             return 1.0;
         };
-        if self.state.live { output.scale } else { config.output_scale(&output.name).unwrap_or(output.scale) }
+        if self.state.live { output.scale } else { config.output_scale(output).unwrap_or(output.scale) }
     }
 
     fn logical(&self, config: &ConfigStore, index: usize) -> (f64, f64) {
@@ -440,7 +450,7 @@ impl Page {
         };
         let mut logical = output.clone();
         logical.scale = self.effective_scale(config, index);
-        if config.output_rotation(&output.name) % 180 != 0 {
+        if config.output_rotation(output) % 180 != 0 {
             std::mem::swap(&mut logical.width, &mut logical.height);
         }
         let (w, h) = display::logical_size(&logical);
@@ -454,7 +464,7 @@ impl Page {
             if self.state.live {
                 i64::from(output.x)
             } else {
-                config.output_position(&output.name).map_or(i64::try_from(index).unwrap_or(0) * 100_000, |(x, _)| x)
+                config.output_position(output).map_or(i64::try_from(index).unwrap_or(0) * 100_000, |(x, _)| x)
             }
         };
         order.sort_by_key(|index| (x(*index), *index));
@@ -639,7 +649,7 @@ impl Page {
 
     fn mode_rows<'a>(&'a self, c: &Ctx, config: &'a ConfigStore, output: &'a OutputInfo) -> Vec<Element<'a, Msg>> {
         let t = c.theme;
-        let configured = config.output_mode(&output.name);
+        let configured = config.output_mode(output);
         let current_size = (output.width, output.height);
         let preferred = output.modes.iter().find(|mode| mode.preferred).copied();
         let hint = if self.state.live { c.t(tr::Key::ModeHint) } else { c.t(tr::Key::ModeOfflineHint) };
@@ -740,7 +750,7 @@ impl Page {
                 .suffix(widgets::inert(
                     t,
                     c.writable,
-                    widgets::segmented(t, turns, config.output_rotation(&output.name), Msg::Rotate),
+                    widgets::segmented(t, turns, config.output_rotation(output), Msg::Rotate),
                 ))
                 .stacked(t.compact)
                 .build(),
@@ -911,12 +921,70 @@ pub fn scale_id(scale: f64) -> u32 {
 mod tests {
     use super::*;
 
-    fn names() -> Vec<String> {
-        vec!["DP-1".to_string(), "eDP-1".to_string()]
+    fn names() -> Vec<Monitor> {
+        vec![Monitor::from("DP-1"), Monitor::from("eDP-1")]
+    }
+
+    fn monitor(make: &str, model: &str) -> OutputInfo {
+        OutputInfo {
+            name: "DP-1".into(),
+            make: make.into(),
+            model: model.into(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale: 1.0,
+            x: 0,
+            y: 0,
+            modes: Vec::new(),
+            physical_mm: (0, 0),
+        }
+    }
+
+    #[test]
+    fn another_monitor_on_the_same_connector_keeps_its_own_settings() {
+        let home = "[[output]]\nname = \"DP-1\"\nmode = \"3840x2160\"\nscale = 1.5\nrotation = 90\nmake = \"Dell\"\nmodel = \"U2720Q\"\n";
+        let mut config = ConfigStore::parse(home);
+        let (dell, lg) = (monitor("Dell", "U2720Q"), monitor("LG", "27GP850"));
+        assert_eq!(config.output_scale(&dell), Some(1.5));
+        assert_eq!((config.output_scale(&lg), config.output_mode(&lg), config.output_rotation(&lg)), (None, None, 0));
+        let mut guard = Guard::default();
+        let before = Guard::capture(&config, vec![Monitor::from(&lg)]);
+        config.set_output_scale(&lg, 1.5);
+        config.tag_output(&lg);
+        assert!(Guard::changed(&before, &config));
+        assert_eq!(config.output_scale(&lg), Some(1.5));
+        assert_eq!(config.output_mode(&dell).as_deref(), Some("3840x2160"));
+        guard.arm(before);
+        guard.revert(&mut config);
+        assert_eq!(config.to_text(), home, "only the table of the new monitor is removed");
+        let moved = OutputInfo { name: "DP-2".into(), ..dell };
+        assert_eq!(config.output_scale(&moved), Some(1.5), "a known monitor is found on another connector");
+    }
+
+    #[test]
+    fn two_monitors_of_one_model_are_set_apart_and_reverted_together() {
+        let first = "[[output]]\nname = \"DP-1\"\nscale = 1.5\nmake = \"Dell\"\nmodel = \"U2720Q\"\n";
+        let mut config = ConfigStore::parse(first);
+        let left = monitor("Dell", "U2720Q");
+        let right = OutputInfo { name: "DP-2".into(), ..left.clone() };
+        let both = || vec![Monitor::from(&left), Monitor::from(&right)];
+        config.tag_output(&right);
+        assert_eq!(config.to_text(), first, "nothing was set for the second one");
+        let before = Guard::capture(&config, both());
+        config.set_output_positions(&[(Monitor::from(&left), 0, 0), (Monitor::from(&right), 1920, 0)]);
+        config.set_output_rotation(&right, 90);
+        assert_eq!((config.output_position(&left), config.output_position(&right)), (Some((0, 0)), Some((1920, 0))));
+        assert_eq!((config.output_rotation(&left), config.output_rotation(&right)), (0, 90));
+        assert_eq!(config.output_scale(&right), Some(1.5), "it starts from what the compositor already applied");
+        let mut guard = Guard::default();
+        guard.arm(before);
+        guard.revert(&mut config);
+        assert_eq!(config.to_text(), first);
     }
 
     fn change(guard: &mut Guard, config: &mut ConfigStore, edit: impl FnOnce(&mut ConfigStore)) {
-        let before = Guard::capture(config, &names());
+        let before = Guard::capture(config, names());
         edit(config);
         assert!(Guard::changed(&before, config));
         guard.arm(before);
@@ -925,12 +993,12 @@ mod tests {
     #[test]
     fn a_written_output_is_tagged_with_its_monitor_once_known() {
         let mut config = ConfigStore::parse("");
-        config.tag_output("DP-1", "Dell", "U2720Q");
+        config.tag_output(&monitor("Dell", "U2720Q"));
         assert_eq!(config.to_text(), "", "only an existing section is tagged");
         config.set_output_scale("DP-1", 1.5);
-        config.tag_output("DP-1", "Unknown", "Unknown");
+        config.tag_output(&monitor("Unknown", "Unknown"));
         assert!(!config.to_text().contains("make"), "an unreadable EDID is not written");
-        config.tag_output("DP-1", "Dell", "U2720Q");
+        config.tag_output(&monitor("Dell", "U2720Q"));
         let text = config.to_text();
         assert!(text.contains("make = \"Dell\"") && text.contains("model = \"U2720Q\""), "{text}");
     }
@@ -985,7 +1053,7 @@ mod tests {
     fn countdown_expires_after_the_confirm_window() {
         let mut config = ConfigStore::parse("");
         let mut guard = Guard::default();
-        let before = Guard::capture(&config, &names());
+        let before = Guard::capture(&config, names());
         config.set_output_scale("DP-1", 2.0);
         let generation = guard.arm(before);
         assert_eq!(guard.remaining(), Some(CONFIRM_SECONDS));
@@ -1001,10 +1069,10 @@ mod tests {
     fn rearming_restarts_the_countdown_and_stales_old_ticks() {
         let mut config = ConfigStore::parse("");
         let mut guard = Guard::default();
-        let first = guard.arm(Guard::capture(&config, &names()));
+        let first = guard.arm(Guard::capture(&config, names()));
         assert_eq!(guard.tick(first), Countdown::Running);
         config.set_output_scale("DP-1", 2.0);
-        let second = guard.arm(Guard::capture(&config, &names()));
+        let second = guard.arm(Guard::capture(&config, names()));
         assert_eq!(guard.tick(first), Countdown::Stale);
         assert_eq!(guard.remaining(), Some(CONFIRM_SECONDS));
         assert_eq!(guard.tick(second), Countdown::Running);
@@ -1014,7 +1082,7 @@ mod tests {
     fn keeping_clears_the_prompt_and_leaves_the_config() {
         let mut config = ConfigStore::parse("");
         let mut guard = Guard::default();
-        let before = Guard::capture(&config, &names());
+        let before = Guard::capture(&config, names());
         config.set_output_scale("DP-1", 2.0);
         let generation = guard.arm(before);
         let applied = config.to_text();
@@ -1029,7 +1097,7 @@ mod tests {
     fn switching_to_mirror_is_guarded_and_reverting_returns_to_extend() {
         let mut config = ConfigStore::parse("[[output]]\nname = \"DP-1\"\nscale = 1.0\n");
         let mut guard = Guard::default();
-        let before = Guard::capture(&config, &names());
+        let before = Guard::capture(&config, names());
         config.set_str(DISPLAYS, ARRANGEMENT, Arrangement::Mirror.key());
         assert!(Guard::changed(&before, &config));
         assert_eq!(Arrangement::of(&config), Arrangement::Mirror);
@@ -1042,7 +1110,7 @@ mod tests {
     #[test]
     fn an_unchanged_value_is_not_a_change() {
         let mut config = ConfigStore::parse("[[output]]\nname = \"DP-1\"\nscale = 1.5\n");
-        let before = Guard::capture(&config, &names());
+        let before = Guard::capture(&config, names());
         config.set_output_scale("DP-1", 1.5);
         assert!(!Guard::changed(&before, &config));
     }

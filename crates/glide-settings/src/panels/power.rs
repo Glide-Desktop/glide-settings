@@ -1,12 +1,15 @@
+use std::time::Duration;
+
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::text;
 use iced::widget::{Row as IcedRow, column, row};
-use iced::{Alignment, Element, Fill, Task};
+use iced::{Alignment, Element, Fill, Subscription, Task};
 
 use super::common::{error_banner, gated, toggle};
 use super::{Ctx, Pane, Panel};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
+use crate::services::bus::{self, Follow};
 use crate::services::config::{ConfigStore, DEFAULT_BATTERY_LOW, DEFAULT_BLANK_AFTER};
 use crate::services::power::{self, BatteryDetails, LidAction, PowerState, Profile};
 use crate::services::run::{Debounce, Jobs, blocking};
@@ -125,6 +128,7 @@ fn read_inhibitors() -> Option<Inhibitors> {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, PowerState),
+    Followed(Follow),
     Inhibitors(Option<Inhibitors>),
     AutoSaver(bool),
     Suspend(Blank),
@@ -191,7 +195,7 @@ impl Pane for Page {
         "кришка",
         "заряд",
     ];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(10));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         if self.loaded || self.jobs.loading {
@@ -204,13 +208,28 @@ impl Pane for Page {
         self.refresh()
     }
 
+    fn sidebar_status(&self, _c: Ctx) -> Option<String> {
+        self.loaded.then(|| super::home::power_status(&self.state).unwrap_or_default())
+    }
+
+    fn changes(&self) -> Subscription<Msg> {
+        bus::changes(power::CHANGES).map(Msg::Followed)
+    }
+
     fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
         match msg {
             Msg::Loaded(generation, _) if !self.jobs.generation.is_current(generation) => {}
             Msg::Loaded(_, state) => {
                 self.state = state;
                 self.loaded = true;
-                self.jobs.loading = false;
+                if self.jobs.loaded() {
+                    return self.refresh();
+                }
+            }
+            Msg::Followed(change) => {
+                if self.jobs.follow(change) {
+                    return self.refresh();
+                }
             }
             Msg::Inhibitors(found) => self.inhibitors = found.unwrap_or_default(),
             Msg::AutoSaver(true) => config.set_bool("topbar", "battery-saver", true),

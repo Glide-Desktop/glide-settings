@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::{mock as sketch, text};
 use iced::widget::{column, container, row};
@@ -55,6 +57,7 @@ pub enum Msg {
     NightFrom(String),
     NightTo(String),
     CommitNight,
+    SettleNight(u64),
     Preset(usize),
 }
 
@@ -68,6 +71,7 @@ pub struct Page {
     settle: Debounce,
     night_from: Option<String>,
     night_to: Option<String>,
+    night_settle: Debounce,
 }
 
 impl Pane for Page {
@@ -89,10 +93,14 @@ impl Pane for Page {
         "sunset",
         "захід сонця",
     ];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(4));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         self.load()
+    }
+
+    fn leave(&mut self, config: &mut ConfigStore) {
+        self.commit_night(config);
     }
 
     fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
@@ -140,13 +148,14 @@ impl Pane for Page {
             Msg::Sunset(on) => config.set_bool("night-light", "sunset", on),
             Msg::NightFrom(value) => {
                 self.night_from = Some(value);
-                self.commit_night(config);
+                return self.night_settle.schedule(Msg::SettleNight);
             }
             Msg::NightTo(value) => {
                 self.night_to = Some(value);
-                self.commit_night(config);
+                return self.night_settle.schedule(Msg::SettleNight);
             }
-            Msg::CommitNight => self.commit_night(config),
+            Msg::SettleNight(generation) if !self.night_settle.is_current(generation) => {}
+            Msg::CommitNight | Msg::SettleNight(_) => self.commit_night(config),
             Msg::Preset(index) => {
                 if let Some((from, to)) = PRESETS.get(index) {
                     self.night_from = None;
@@ -188,6 +197,7 @@ impl Page {
     }
 
     fn commit_night(&mut self, config: &mut ConfigStore) {
+        self.night_settle.cancel();
         for (draft, key) in [(&mut self.night_from, "from"), (&mut self.night_to, "to")] {
             if let Some(value) = draft
                 && parse_clock(value).is_some()

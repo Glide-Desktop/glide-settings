@@ -9,7 +9,7 @@ use super::common::{gated, switch_row};
 use super::{Ctx, Pane};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
-use crate::services::config::{ConfigStore, WallpaperFit};
+use crate::services::config::{ConfigStore, Monitor, WallpaperFit};
 use crate::services::display;
 use crate::services::run::blocking;
 use crate::services::wallpaper::{self, Gallery, Thumbnail};
@@ -61,6 +61,7 @@ mod tr {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Wallpapers(Gallery),
+    Progress(Gallery),
     Reload,
     Pick(PathBuf),
     UseBuiltin,
@@ -197,6 +198,7 @@ impl Pane for Page {
                 self.loading = false;
                 self.loaded = true;
             }
+            Msg::Progress(gallery) if self.loading && !self.loaded => self.gallery = gallery,
             Msg::Reload => {
                 if !self.loading {
                     return self.load(config);
@@ -244,7 +246,7 @@ impl Pane for Page {
                 }
             }
             Msg::CustomThumbnail(Some(thumb)) if !self.has(&thumb.path) => self.gallery.items.insert(0, thumb),
-            Msg::CustomThumbnail(_) => {}
+            Msg::Progress(_) | Msg::CustomThumbnail(_) => {}
             Msg::Solid(rgb) => return self.apply_solid(rgb),
             Msg::SolidHex(text) => {
                 self.solid_hex = text;
@@ -339,9 +341,15 @@ impl Page {
 
     fn share(&mut self, config: &mut ConfigStore) {
         self.solid_pending = None;
-        if let Some(name) = self.screen.as_deref() {
-            config.set_output_wallpaper(name, None);
+        if let Some(monitor) = self.monitor() {
+            config.set_output_wallpaper(monitor, None);
         }
+    }
+
+    fn monitor(&self) -> Option<Monitor> {
+        let name = self.screen.as_deref()?;
+        let screen = self.screens.iter().find(|screen| screen.name == name);
+        Some(screen.map_or_else(|| Monitor::from(name), Monitor::from))
     }
 
     fn update_slideshow(&mut self, msg: Slideshow, config: &mut ConfigStore) -> Task<Msg> {
@@ -381,22 +389,18 @@ impl Page {
     }
 
     fn chosen(&self, config: &ConfigStore) -> Option<PathBuf> {
-        let own = self.screen.as_deref().and_then(|name| config.output_wallpaper(name));
+        let own = self.monitor().and_then(|monitor| config.output_wallpaper(monitor));
         own.or_else(|| config.wallpaper()).filter(|path| path != Path::new(BUILTIN))
     }
 
     fn choose(&self, config: &mut ConfigStore, path: Option<&Path>) {
-        if let Some(name) = self.screen.as_deref() {
-            config.set_output_wallpaper(name, Some(path.unwrap_or(Path::new(BUILTIN))));
-            if let Some(screen) = self.screens.iter().find(|screen| screen.name == name) {
-                config.tag_output(name, &screen.make, &screen.model);
-            }
+        if let Some(monitor) = self.monitor() {
+            config.set_output_wallpaper(monitor.clone(), Some(path.unwrap_or(Path::new(BUILTIN))));
+            config.tag_output(monitor);
             return;
         }
         for screen in &self.screens {
-            if config.output_wallpaper(&screen.name).is_some() {
-                config.set_output_wallpaper(&screen.name, None);
-            }
+            config.set_output_wallpaper(screen, None);
         }
         config.remove("general", "wallpaper-folder");
         config.set_wallpaper(path);
@@ -415,7 +419,7 @@ impl Page {
                 index.checked_sub(1).and_then(|index| self.screens.get(index)).map(|screen| screen.name.clone()),
             )
         };
-        let own = self.screen.as_deref().is_some_and(|name| config.output_wallpaper(name).is_some());
+        let own = self.monitor().is_some_and(|monitor| config.output_wallpaper(monitor).is_some());
         let row = Row::new(t, c.t(tr::Key::Screen))
             .subtitle(c.t(tr::Key::ScreenHint))
             .suffix(gated(*c, widgets::segmented(t, options, selected.map_or(0, |index| index + 1), pick)))
@@ -471,9 +475,16 @@ impl Page {
     fn load(&mut self, config: &ConfigStore) -> Task<Msg> {
         self.loading = true;
         let current = config.wallpaper();
-        Task::perform(blocking(move || wallpaper::gallery(current.as_deref())), |gallery| {
-            Msg::Wallpapers(gallery.unwrap_or_default())
-        })
+        let (progress, partial) = iced::futures::channel::mpsc::unbounded();
+        let work = move || {
+            wallpaper::gallery(current.as_deref(), |gallery| {
+                let _ = progress.unbounded_send(gallery);
+            })
+        };
+        Task::batch([
+            Task::run(partial, Msg::Progress),
+            Task::perform(blocking(work), |gallery| Msg::Wallpapers(gallery.unwrap_or_default())),
+        ])
     }
 
     fn apply_solid(&mut self, rgb: [u8; 3]) -> Task<Msg> {

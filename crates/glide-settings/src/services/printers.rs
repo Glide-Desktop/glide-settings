@@ -138,19 +138,12 @@ pub fn connection_label(uri: &str) -> &'static str {
 }
 
 fn c_locale(program: &str, args: &[&str]) -> Result<String, String> {
-    let result = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("{program}: {err}"))?;
-    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
-    if result.status.success() {
-        Ok(stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
-        Err(if stderr.is_empty() { stdout.trim().to_string() } else { stderr })
-    }
+    run::status_in_locale("C", program, args, run::READ_LIMIT)
+}
+
+#[must_use]
+pub(crate) fn read_jobs(printers: &[Printer]) -> Vec<Job> {
+    c_locale("lpstat", &["-o"]).map(|text| parse_jobs(&text, printers)).unwrap_or_default()
 }
 
 #[must_use]
@@ -167,7 +160,7 @@ pub fn read() -> PrintState {
             }
         }
     }
-    let jobs = c_locale("lpstat", &["-o"]).map(|text| parse_jobs(&text, &printers)).unwrap_or_default();
+    let jobs = read_jobs(&printers);
     PrintState {
         available: true,
         running,

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use glide_sdk::widget::mock as sketch;
 use iced::widget::{Column, container, row};
-use iced::{Alignment, Element, Length, Task};
+use iced::{Alignment, Element, Length, Subscription, Task};
 
 use super::apps::app_icon;
 use super::common::{gated, switch_row};
@@ -11,6 +11,7 @@ use super::{Ctx, Pane};
 use crate::i18n::{Key as K, Lang};
 use crate::icons::Icon;
 use crate::services::apps::{self, DesktopApp};
+use crate::services::bus::{self, Follow};
 use crate::services::config::{ConfigStore, DEFAULT_ITEM_SIZE, icon_size_for};
 use crate::services::dock::{self, Pin};
 use crate::services::ipc;
@@ -148,6 +149,7 @@ pub enum Msg {
     Slide(Knob, f64),
     Commit,
     Settle(u64),
+    PinsFollowed(Follow),
     Pins(u64, Result<Option<Vec<Pin>>, String>),
     Apps(Vec<DesktopApp>, HashMap<String, PathBuf>),
     MovePin(usize, bool),
@@ -185,7 +187,6 @@ impl Pane for Page {
         "збільшення",
         "розмір іконок",
     ];
-    const POLLS: bool = true;
 
     fn open(&mut self, c: Ctx, config: &ConfigStore) -> Task<Msg> {
         let lang = c.lang.key().to_string();
@@ -210,8 +211,8 @@ impl Pane for Page {
         Task::batch([self.load_pins(), apps])
     }
 
-    fn tick(&mut self, _c: Ctx) -> Task<Msg> {
-        self.load_pins()
+    fn changes(&self) -> Subscription<Msg> {
+        bus::changes(dock::CHANGES).map(Msg::PinsFollowed)
     }
 
     fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
@@ -227,6 +228,7 @@ impl Pane for Page {
             }
             Msg::Settle(generation) if !self.settle.is_current(generation) => {}
             Msg::Commit | Msg::Settle(_) => self.flush(config),
+            Msg::PinsFollowed(_) => return self.load_pins(),
             Msg::Pins(generation, result) => {
                 if !self.generation.is_current(generation) {
                     return Task::none();
@@ -292,7 +294,7 @@ impl Page {
     }
 
     fn load_pins(&mut self) -> Task<Msg> {
-        let generation = self.generation.current();
+        let generation = self.generation.bump();
         Task::perform(blocking(dock::load), move |pins| {
             Msg::Pins(generation, pins.unwrap_or_else(|| Err(String::from("cancelled"))))
         })

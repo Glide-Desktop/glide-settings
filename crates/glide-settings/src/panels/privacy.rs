@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use glide_config::permissions::Access;
 use iced::widget::{column, row};
 use iced::{Alignment, Element, Task};
@@ -5,10 +7,11 @@ use iced::{Alignment, Element, Task};
 use super::common::{error_banner, presets};
 use super::{Ctx, Pane};
 use crate::icons::Icon;
+use crate::services::bus::Follow;
 use crate::services::config::ConfigStore;
 use crate::services::gsettings;
 use crate::services::privacy::{self, Footprint, PRIVACY, PrivacyState};
-use crate::services::run::blocking;
+use crate::services::run::{Jobs, blocking};
 use crate::services::system::format_bytes;
 use crate::theme::{self, Tone};
 use crate::widgets::note;
@@ -76,6 +79,7 @@ pub enum Cleanup {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(Box<PrivacyState>),
+    Live(Option<Box<PrivacyState>>),
     Remember(bool),
     MaxAge(Choice),
     Ask(Cleanup),
@@ -91,7 +95,8 @@ pub enum Msg {
 #[derive(Debug, Default)]
 pub struct Page {
     state: PrivacyState,
-    loading: bool,
+    jobs: Jobs,
+    reading_live: bool,
     confirm: Option<Cleanup>,
     cleaned: Vec<Cleanup>,
     error: Option<String>,
@@ -118,7 +123,7 @@ impl Pane for Page {
         "кошик",
         "історія",
     ];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(4));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         self.cleaned.clear();
@@ -129,7 +134,17 @@ impl Pane for Page {
         match msg {
             Msg::Loaded(state) => {
                 self.state = *state;
-                self.loading = false;
+                if self.jobs.loaded() {
+                    return self.reload();
+                }
+            }
+            Msg::Live(live) => {
+                self.reading_live = false;
+                if let Some(live) = live {
+                    self.state.usage = live.usage;
+                    self.state.pipewire = live.pipewire;
+                    self.state.permissions = live.permissions;
+                }
             }
             Msg::Remember(on) => {
                 self.state.remember_recent = on;
@@ -188,6 +203,13 @@ impl Pane for Page {
     }
 
     fn tick(&mut self, _c: Ctx) -> Task<Msg> {
+        if self.jobs.loading || std::mem::replace(&mut self.reading_live, true) {
+            return Task::none();
+        }
+        Task::perform(blocking(|| Box::new(privacy::read_live())), Msg::Live)
+    }
+
+    fn resume(&mut self, _c: Ctx) -> Task<Msg> {
         self.reload()
     }
 
@@ -220,10 +242,10 @@ impl Pane for Page {
 
 impl Page {
     fn reload(&mut self) -> Task<Msg> {
-        if self.loading {
+        if self.jobs.start_loading().is_none() {
+            self.jobs.follow(Follow::Changed);
             return Task::none();
         }
-        self.loading = true;
         Task::perform(blocking(privacy::read), |state| Msg::Loaded(Box::new(state.unwrap_or_default())))
     }
 

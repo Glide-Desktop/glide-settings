@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::text;
 use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Fill, Length, Task};
+use iced::{Alignment, Element, Fill, Length, Subscription, Task};
 
 use super::common::{choice, error_banner, switch_row};
 use super::{Ctx, Pane};
@@ -152,6 +154,7 @@ pub enum Msg {
     Applied(Option<Result<(), String>>),
     Format(ClockFormat),
     ShowDate(bool),
+    Minute,
 }
 
 #[allow(clippy::struct_excessive_bools)] // Independent view flags, not a state machine
@@ -233,7 +236,6 @@ impl Pane for Page {
         "часовий пояс",
         "синхронізація",
     ];
-    const POLLS: bool = true;
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         self.now = tz::now();
@@ -251,7 +253,12 @@ impl Pane for Page {
         if self.busy { Task::none() } else { self.refresh() }
     }
 
-    fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
+    fn changes(&self) -> Subscription<Msg> {
+        let left = 60 - self.now.rem_euclid(60).unsigned_abs();
+        iced::time::every(Duration::from_secs(left)).map(|_| Msg::Minute)
+    }
+
+    fn update(&mut self, msg: Msg, c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
         match msg {
             Msg::Loaded(generation, snapshot) => {
                 if self.generation.is_current(generation) {
@@ -261,7 +268,7 @@ impl Pane for Page {
                     self.zone = zone;
                     self.week_start = week_start.or(self.week_start);
                     self.now = tz::now();
-                    if first || self.date_text.is_empty() {
+                    if first {
                         self.fill_manual();
                     }
                 }
@@ -312,6 +319,7 @@ impl Pane for Page {
                 ClockFormat::H24 => config.set_bool("topbar", "clock-24h", true),
                 ClockFormat::H12 => config.set_bool("topbar", "clock-24h", false),
             },
+            Msg::Minute => return self.tick(c),
             Msg::ShowDate(show) => config.set_bool("topbar", "clock-date", show),
         }
         Task::none()

@@ -62,6 +62,11 @@ fn overridden(fields: &Fields) -> bool {
     fields.values.get(OVERRIDE_KEY).is_some_and(|flag| flag == "true")
 }
 
+fn is_enabled(fields: &Fields) -> bool {
+    let is = |key: &str, value: &str| fields.values.get(key).is_some_and(|found| found == value);
+    !is("Hidden", "true") && !is("X-GNOME-Autostart-enabled", "false")
+}
+
 #[must_use]
 pub fn build_entry(
     id: &str, fields: &Fields, lang: &str, desktops: &[String], exists: &dyn Fn(&str) -> bool, provided: Provided,
@@ -88,7 +93,7 @@ pub fn build_entry(
         exec: apps::strip_field_codes(&exec),
         user_path: None,
         system_path: None,
-        enabled: get("Hidden") != "true" && get("X-GNOME-Autostart-enabled") != "false",
+        enabled: is_enabled(fields),
         desktop_ok,
         conditional: !get("AutostartCondition").is_empty(),
         runnable: fields.is_app && !exec.is_empty() && (program.is_empty() || exists(&program)),
@@ -245,10 +250,19 @@ pub fn enabled_text(text: &str, enabled: bool) -> String {
 }
 
 pub(crate) fn set_enabled(entry: &Entry, enabled: bool) -> Result<(), String> {
+    set_enabled_in(user_dir(), entry, enabled)
+}
+
+fn set_enabled_in(dir: Option<PathBuf>, entry: &Entry, enabled: bool) -> Result<(), String> {
     let describe = |path: &Path, err: std::io::Error| format!("{}: {err}", path.display());
     if let Some(user) = &entry.user_path {
         let text = std::fs::read_to_string(user).map_err(|err| describe(user, err))?;
-        if enabled && overridden(&parse_fields(&text)) && entry.system_path.is_some() {
+        if enabled
+            && overridden(&parse_fields(&text))
+            && entry.system_path.as_ref().is_some_and(|system| {
+                std::fs::read_to_string(system).is_ok_and(|text| is_enabled(&parse_fields(&text)))
+            })
+        {
             return std::fs::remove_file(user).map_err(|err| describe(user, err));
         }
         return apps::write_file(user, &enabled_text(&text, enabled)).map_err(|err| describe(user, err));
@@ -256,12 +270,9 @@ pub(crate) fn set_enabled(entry: &Entry, enabled: bool) -> Result<(), String> {
     let Some(system) = &entry.system_path else {
         return Ok(());
     };
-    if enabled {
-        return Ok(());
-    }
-    let dir = user_dir().ok_or_else(|| String::from("HOME is not set"))?;
+    let dir = dir.ok_or_else(|| String::from("HOME is not set"))?;
     let text = std::fs::read_to_string(system).map_err(|err| describe(system, err))?;
-    let text = set_key(&enabled_text(&text, false), OVERRIDE_KEY, Some("true"));
+    let text = set_key(&enabled_text(&text, enabled), OVERRIDE_KEY, Some("true"));
     let target = dir.join(&entry.id);
     apps::write_file(&target, &text).map_err(|err| describe(&target, err))
 }
@@ -272,5 +283,30 @@ pub fn remove(entry: &Entry) -> Result<(), String> {
             std::fs::remove_file(path).map_err(|err| format!("{}: {err}", path.display()))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_entry_that_ships_disabled_can_be_switched_on_and_off() {
+        let root = std::env::temp_dir().join(format!("glide-settings-shipped-off-{}", std::process::id()));
+        let (user, system) = (root.join("user"), root.join("system"));
+        std::fs::create_dir_all(&user).expect("user");
+        std::fs::create_dir_all(&system).expect("system");
+        std::fs::write(system.join("a.desktop"), "[Desktop Entry]\nType=Application\nName=A\nExec=a\nHidden=true\n")
+            .expect("entry");
+        let scan = || {
+            let desktops = [String::from("glide")];
+            scan_dirs(Some(&user), std::slice::from_ref(&system), "en", &desktops, &|_| true, Provided::ALL).remove(0)
+        };
+        assert!(!scan().enabled);
+        for enabled in [true, false, true] {
+            set_enabled_in(Some(user.clone()), &scan(), enabled).expect("saved");
+            assert_eq!(scan().enabled, enabled);
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

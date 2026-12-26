@@ -1,10 +1,15 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use glide_bus::{Connection, Proxy, block_on, error_reply};
+use iced::widget::image::Handle;
 use zbus::OwnedObjectPath;
 use zbus::proxy::MethodFlags;
 
 use super::run;
+use super::vpn::SecretFile;
+
+const ICON_SIDE: u32 = 512;
+const FACE_DIRS: [&str; 2] = ["/usr/share/pixmaps/faces", "/usr/share/plasma/avatars"];
 
 const ACCOUNTS: &str = "org.freedesktop.Accounts";
 const ACCOUNTS_PATH: &str = "/org/freedesktop/Accounts";
@@ -17,6 +22,7 @@ pub struct Account {
     pub user_name: String,
     pub real_name: String,
     pub icon_file: String,
+    pub picture: Option<Handle>,
     pub administrator: bool,
     pub automatic_login: bool,
     pub locked: bool,
@@ -63,6 +69,20 @@ pub struct UsersState {
     pub linger: Option<bool>,
     pub groups: Vec<String>,
     pub faces: Vec<PathBuf>,
+}
+
+impl UsersState {
+    pub(crate) fn keep_pictures(&mut self, previous: &Self) {
+        for account in self.me.iter_mut().chain(&mut self.others) {
+            let known = previous.me.iter().chain(&previous.others).find(|known| known.path == account.path);
+            let known = known.and_then(|known| known.picture.as_ref());
+            if let (Some(Handle::Bytes(_, bytes)), Some(Handle::Bytes(_, old))) = (&account.picture, known)
+                && bytes == old
+            {
+                account.picture = known.cloned();
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -141,6 +161,7 @@ fn read_account(bus: &Connection, path: &str) -> zbus::Result<Account> {
         user_name: text("UserName"),
         real_name: text("RealName"),
         icon_file: text("IconFile"),
+        picture: None,
         administrator: user.get_property::<i32>("AccountType").unwrap_or(0) == 1,
         automatic_login: user.get_property::<bool>("AutomaticLogin").unwrap_or(false),
         locked: user.get_property::<bool>("Locked").unwrap_or(false),
@@ -180,7 +201,7 @@ fn read_accounts() -> zbus::Result<(Option<Account>, Vec<Account>)> {
 }
 
 fn read_faces() -> Vec<PathBuf> {
-    let mut faces: Vec<PathBuf> = ["/usr/share/pixmaps/faces", "/usr/share/plasma/avatars"]
+    let mut faces: Vec<PathBuf> = FACE_DIRS
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flat_map(Iterator::flatten)
@@ -208,6 +229,9 @@ pub fn read() -> UsersState {
     for account in me.iter_mut().chain(others.iter_mut()) {
         if !account.icon_file.is_empty() && !std::path::Path::new(&account.icon_file).is_file() {
             account.icon_file.clear();
+        }
+        if !account.icon_file.to_lowercase().ends_with(".svg") {
+            account.picture = std::fs::read(&account.icon_file).ok().map(Handle::from_bytes);
         }
     }
     let sessions: Vec<Session> = run::output("loginctl", &["list-sessions", "--no-legend"])
@@ -401,12 +425,13 @@ pub(crate) fn create_user(
     }
     let real_name = clean_real_name(real_name).ok_or_else(|| "That name is too long".to_string())?;
     let hash = hash_password(password)?;
+    let kept_home = Path::new("/home").join(user_name).exists();
     let path: OwnedObjectPath =
         call_manager("CreateUser", &(user_name.to_string(), real_name, i32::from(administrator)))?;
     call_user_with(path.as_str(), "SetPassword", &(hash, String::new())).inspect_err(|_| {
         let uid = Connection::system().and_then(|bus| user_proxy(&bus, path.as_str())?.get_property::<u64>("Uid")).ok();
         if let Some(uid) = uid {
-            let _ = delete_user(uid, true);
+            let _ = delete_user(uid, !kept_home);
         }
     })
 }
@@ -432,15 +457,27 @@ pub fn set_icon(path: &str, file: &str) -> Result<String, String> {
     if !file.is_file() {
         return Err(format!("{} is not a file", file.display()));
     }
-    let valid = image::ImageReader::open(&file)
-        .and_then(image::ImageReader::with_guessed_format)
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-        .is_some();
-    if !valid {
-        return Err(format!("{} is not a PNG or JPEG image", file.display()));
+    let picture = icon_png(&file).ok_or_else(|| format!("{} is not a PNG or JPEG image", file.display()))?;
+    if FACE_DIRS.iter().any(|dir| file.starts_with(dir)) {
+        return call_user(path, "SetIconFile", &file.to_string_lossy());
     }
-    call_user(path, "SetIconFile", &file.to_string_lossy())
+    let dir = glide_config::runtime_dir().ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
+    let small = SecretFile::create(&dir, &picture)?;
+    call_user(path, "SetIconFile", &small.0.to_string_lossy())
+}
+
+fn icon_png(file: &Path) -> Option<Vec<u8>> {
+    use image::ImageDecoder;
+    let mut decoder = super::wallpaper::limited_reader(file)?.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    picture.apply_orientation(orientation);
+    if picture.width().max(picture.height()) > ICON_SIDE {
+        picture = picture.thumbnail(ICON_SIDE, ICON_SIDE);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.into_rgba8().write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
 }
 
 pub(crate) fn set_linger(user: &str, on: bool) -> Result<String, String> {

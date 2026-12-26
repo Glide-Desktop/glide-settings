@@ -41,6 +41,10 @@ impl Volume {
     }
 }
 
+fn is_hidden(mount: &Path) -> bool {
+    HIDDEN_MOUNTS.iter().any(|prefix| mount.starts_with(prefix)) && !mount.starts_with("/run/media")
+}
+
 #[must_use]
 pub fn parse_volumes(text: &str) -> Vec<Volume> {
     let mut volumes: Vec<Volume> = text
@@ -57,9 +61,7 @@ pub fn parse_volumes(text: &str) -> Vec<Volume> {
             Some(Volume { source, fstype, total, used, avail, mount })
         })
         .filter(|volume| {
-            volume.total > 0
-                && !PSEUDO_FS.contains(&volume.fstype.as_str())
-                && !HIDDEN_MOUNTS.iter().any(|prefix| volume.mount.starts_with(prefix))
+            volume.total > 0 && !PSEUDO_FS.contains(&volume.fstype.as_str()) && !is_hidden(Path::new(&volume.mount))
         })
         .collect();
     volumes.sort_by(|a, b| {

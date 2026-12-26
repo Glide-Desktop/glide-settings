@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use super::run;
 use super::timedate::{authorized_call, system_proxy};
-use super::tz::Civil;
+use super::tz::{Civil, LocalType};
 
 const DEST: &str = "org.freedesktop.locale1";
 const PATH: &str = "/org/freedesktop/locale1";
@@ -388,7 +388,7 @@ fn two_digit_year(year: i64) -> String {
 }
 
 #[must_use]
-pub fn strftime(pattern: &str, when: &Civil, formats: &Formats, zone: &str) -> String {
+pub fn strftime(pattern: &str, when: &Civil, formats: &Formats, zone: &LocalType) -> String {
     let mut out = String::new();
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -432,7 +432,14 @@ pub fn strftime(pattern: &str, when: &Civil, formats: &Formats, zone: &str) -> S
             'S' => out.push_str(&two(when.second)),
             'p' => out.push_str(meridiem),
             'P' => out.push_str(&meridiem.to_lowercase()),
-            'Z' => out.push_str(zone),
+            'C' => out.push_str(&two_digit_year(when.year.div_euclid(100))),
+            'Z' => out.push_str(&zone.abbr),
+            'z' => {
+                let sign = if zone.offset < 0 { '-' } else { '+' };
+                let minutes = zone.offset.unsigned_abs() / 60;
+                let offset = format!("{sign}{:02}{:02}", minutes / 60, minutes % 60);
+                out.push_str(&offset);
+            }
             'n' => out.push('\n'),
             't' => out.push('\t'),
             'r' => {

@@ -3,6 +3,7 @@ pub mod apps;
 pub mod audio;
 pub mod autostart;
 pub mod bluetooth;
+pub mod bus;
 pub mod config;
 pub mod display;
 pub mod dock;

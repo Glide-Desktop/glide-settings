@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::run;
 use super::storage::home_dir as home;
@@ -222,13 +223,19 @@ pub fn resolve(apps: &[DesktopApp], id: &str) -> DesktopApp {
 }
 
 #[must_use]
-pub fn mime_options(apps: &[DesktopApp], mimes: &[&str], current: Option<&str>) -> Vec<DesktopApp> {
-    let mut options: Vec<DesktopApp> =
-        apps.iter().filter(|app| !app.no_display && handles(app, mimes)).cloned().collect();
+pub fn mime_options(apps: &[DesktopApp], mimes: &[&str], current: Option<&str>) -> Vec<Arc<DesktopApp>> {
+    let options = apps.iter().filter(|app| !app.no_display && handles(app, mimes)).cloned().map(Arc::new).collect();
+    with_current(options, apps, current)
+}
+
+#[must_use]
+pub(crate) fn with_current(
+    mut options: Vec<Arc<DesktopApp>>, apps: &[DesktopApp], current: Option<&str>,
+) -> Vec<Arc<DesktopApp>> {
     if let Some(id) = current
         && !options.iter().any(|app| app.id == id)
     {
-        options.insert(0, resolve(apps, id));
+        options.insert(0, Arc::new(resolve(apps, id)));
     }
     options
 }

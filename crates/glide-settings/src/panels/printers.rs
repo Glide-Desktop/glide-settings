@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::text;
 use iced::widget::{column, row};
@@ -55,6 +57,7 @@ use tr::Key as T;
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, PrintState),
+    Queue(u64, Option<Vec<Job>>),
     Refresh,
     Select(String),
     MakeDefault(String),
@@ -79,12 +82,9 @@ impl Pane for Page {
     type Msg = Msg;
 
     const KEYWORDS: &'static [&'static str] = &["printer", "print", "cups", "queue", "принтер", "друк", "черга"];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(4));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
-        if self.loaded || self.jobs.loading {
-            return Task::none();
-        }
         self.refresh()
     }
 
@@ -99,6 +99,13 @@ impl Pane for Page {
                     && !self.state.printers.iter().any(|printer| &printer.name == name)
                 {
                     self.selected = None;
+                }
+            }
+            Msg::Queue(generation, _) if !self.jobs.generation.is_current(generation) => {}
+            Msg::Queue(_, queue) => {
+                self.jobs.loading = false;
+                if queue.is_some_and(|queue| queue != self.state.jobs) {
+                    return self.refresh();
                 }
             }
             Msg::Refresh => return self.refresh(),
@@ -164,6 +171,15 @@ impl Pane for Page {
     }
 
     fn tick(&mut self, _c: Ctx) -> Task<Msg> {
+        if self.state.printers.is_empty() {
+            return Task::none();
+        }
+        let Some(generation) = self.jobs.start_loading() else { return Task::none() };
+        let printers = self.state.printers.clone();
+        Task::perform(blocking(move || printers::read_jobs(&printers)), move |queue| Msg::Queue(generation, queue))
+    }
+
+    fn resume(&mut self, _c: Ctx) -> Task<Msg> {
         self.refresh()
     }
 }

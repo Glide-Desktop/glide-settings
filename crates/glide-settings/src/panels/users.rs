@@ -177,7 +177,8 @@ impl Pane for Page {
 
     fn update(&mut self, msg: Msg, _c: Ctx, _config: &mut ConfigStore) -> Task<Msg> {
         match msg {
-            Msg::Loaded(state) => {
+            Msg::Loaded(mut state) => {
+                state.keep_pictures(&self.state);
                 self.state = *state;
                 self.loaded = true;
                 self.loading = false;
@@ -727,6 +728,9 @@ fn ago(c: &Ctx, timestamp: i64) -> String {
 
 #[must_use]
 pub fn portrait<'a, M: 'a>(t: ThemeState, account: &Account, size: f32) -> Element<'a, M> {
+    if let Some(picture) = &account.picture {
+        return glide_sdk::widget::picture(picture.clone(), size, size, iced::ContentFit::Cover, size / 2.0);
+    }
     match account.icon() {
         Some(path) => glide_sdk::widget::photo(&path, size, size / 2.0),
         None => widgets::avatar(t, account.display_name(), size),

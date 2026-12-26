@@ -1,15 +1,18 @@
+use std::time::Duration;
+
 use glide_config::toolkits::Support;
 use glide_sdk::widget::{self as sdk, Glance, Issue, Severity};
 use iced::widget::Column;
-use iced::{Element, Task};
+use iced::{Element, Subscription, Task};
 
 use super::{Category, Ctx, Pane, Panel};
 use crate::services::audio::{self, AudioState};
+use crate::services::bus::{self, Follow};
 use crate::services::config::ConfigStore;
 use crate::services::history::{Change, Setting};
 use crate::services::network::{self, NetworkState, Rescan};
 use crate::services::power::{self, PowerState};
-use crate::services::run::{Generation, blocking};
+use crate::services::run::{Generation, Jobs, blocking};
 use crate::services::storage::{self, Volume};
 use crate::services::system::format_bytes;
 use crate::theme;
@@ -109,6 +112,53 @@ fn history_label(c: &Ctx, change: &Change) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Network,
+    Sound,
+    Power,
+}
+
+const PARTS: [Part; 3] = [Part::Network, Part::Sound, Part::Power];
+
+impl Part {
+    const fn panel(self) -> Panel {
+        match self {
+            Self::Network => Panel::Network,
+            Self::Sound => Panel::Sound,
+            Self::Power => Panel::Power,
+        }
+    }
+
+    fn changes(self) -> Subscription<Follow> {
+        match self {
+            Self::Network => bus::changes(network::CHANGES),
+            Self::Sound => audio::changes(),
+            Self::Power => bus::changes(power::CHANGES),
+        }
+    }
+
+    fn read(self) -> Reading {
+        match self {
+            Self::Network => Reading::Network(network::read(Rescan::No)),
+            Self::Sound => Reading::Sound(audio::read_output()),
+            Self::Power => Reading::Power(power::read_state()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Reading {
+    Network(NetworkState),
+    Sound(AudioState),
+    Power(PowerState),
+}
+
+pub(crate) fn follow_others(shown: &[Panel]) -> impl Iterator<Item = Subscription<Msg>> {
+    let others = PARTS.into_iter().filter(|part| !shown.contains(&part.panel()));
+    others.map(|part| part.changes().with(part).map(|(part, change)| Msg::Followed(part, change)))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     network: NetworkState,
@@ -118,13 +168,18 @@ pub struct Snapshot {
     toolkits: Option<Support>,
 }
 
+fn check() -> (Option<Volume>, Support) {
+    (storage::volumes().into_iter().find(|volume| volume.mount == "/"), Support::detect())
+}
+
 fn snapshot() -> Snapshot {
+    let (disk, toolkits) = check();
     Snapshot {
         network: network::read(Rescan::No),
-        audio: audio::read(),
+        audio: audio::read_output(),
         power: power::read_state(),
-        disk: storage::volumes().into_iter().find(|volume| volume.mount == "/"),
-        toolkits: Some(Support::detect()),
+        disk,
+        toolkits: Some(toolkits),
     }
 }
 
@@ -140,6 +195,10 @@ pub enum Problem {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, Box<Snapshot>),
+    Followed(Part, Follow),
+    Read(Part, u64, Option<Reading>),
+    Listed(u64, Option<NetworkState>),
+    Checked(Option<(Option<Volume>, Support)>),
     Toggle(Problem),
     Open(Panel),
     Undo(Change),
@@ -150,7 +209,8 @@ pub struct Page {
     snapshot: Option<Snapshot>,
     open: Vec<Problem>,
     generation: Generation,
-    loading: bool,
+    loaded: bool,
+    parts: [Jobs; PARTS.len()],
 }
 
 const LOW_DISK: f32 = 0.92;
@@ -158,9 +218,28 @@ const WORN_BATTERY: f64 = 70.0;
 
 impl Page {
     fn load(&mut self) -> Task<Msg> {
-        self.loading = true;
+        for jobs in &mut self.parts {
+            jobs.generation.bump();
+            jobs.loading = false;
+            jobs.start_loading();
+        }
         let generation = self.generation.bump();
         Task::perform(blocking(snapshot), move |found| Msg::Loaded(generation, Box::new(found.unwrap_or_default())))
+    }
+
+    fn read(&mut self, part: Part) -> Task<Msg> {
+        let Some(generation) = self.parts[part as usize].start_loading() else { return Task::none() };
+        Task::perform(blocking(move || part.read()), move |reading| Msg::Read(part, generation, reading))
+    }
+
+    fn finish(&mut self, part: Part) -> Task<Msg> {
+        let jobs = &mut self.parts[part as usize];
+        jobs.generation.bump();
+        if jobs.loaded() { self.read(part) } else { Task::none() }
+    }
+
+    fn overview(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref().filter(|_| self.loaded)
     }
 
     #[must_use]
@@ -342,17 +421,31 @@ impl Page {
     pub fn status_of(&self, panel: Panel, c: Ctx) -> Option<String> {
         let snapshot = self.snapshot.as_ref()?;
         match panel {
-            Panel::Network => snapshot.network.active().map(|active| active.ssid.clone()).or_else(|| {
-                snapshot.network.wired.iter().any(|wired| wired.connected).then(|| c.t(T::Wired).to_string())
-            }),
-            Panel::Sound => snapshot.audio.output.map(|level| {
-                if level.muted { c.t(T::Muted).to_string() } else { format!("{} %", (level.volume * 100.0).round()) }
-            }),
-            Panel::Power => snapshot.power.battery.map(|battery| format!("{} %", battery.percent)),
+            Panel::Home => self.sidebar_status(c),
+            Panel::Network => network_status(&c, &snapshot.network),
+            Panel::Sound => sound_status(&c, &snapshot.audio),
+            Panel::Power => power_status(&snapshot.power),
             Panel::Storage => snapshot.disk.as_ref().map(|disk| format_bytes(disk.avail, c.lang)),
             _ => None,
         }
     }
+}
+
+pub(crate) fn network_status(c: &Ctx, state: &NetworkState) -> Option<String> {
+    state
+        .active()
+        .map(|active| active.ssid.clone())
+        .or_else(|| state.wired.iter().any(|wired| wired.connected).then(|| c.t(T::Wired).to_string()))
+}
+
+pub(crate) fn sound_status(c: &Ctx, state: &AudioState) -> Option<String> {
+    state.output.map(|level| {
+        if level.muted { c.t(T::Muted).to_string() } else { format!("{} %", (level.volume * 100.0).round()) }
+    })
+}
+
+pub(crate) fn power_status(state: &PowerState) -> Option<String> {
+    state.battery.map(|battery| format!("{} %", battery.percent))
 }
 
 impl Pane for Page {
@@ -360,25 +453,66 @@ impl Pane for Page {
 
     const KEYWORDS: &'static [&'static str] =
         &["overview", "home", "status", "summary", "огляд", "стан", "головна", "проблеми"];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(30));
 
-    fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
-        self.load()
+    fn open(&mut self, c: Ctx, _config: &ConfigStore) -> Task<Msg> {
+        if self.loaded { self.tick(c) } else { self.load() }
     }
 
     fn tick(&mut self, _c: Ctx) -> Task<Msg> {
-        if self.loading {
-            return Task::none();
-        }
-        self.load()
+        let Some(snapshot) = self.overview() else { return Task::none() };
+        let network = snapshot.network.clone();
+        let generation = self.parts[Part::Network as usize].generation.current();
+        Task::batch([
+            Task::perform(blocking(move || network::read_list(network, Rescan::No)), move |state| {
+                Msg::Listed(generation, state)
+            }),
+            Task::perform(blocking(check), Msg::Checked),
+            self.read(Part::Power),
+        ])
+    }
+
+    fn resume(&mut self, _c: Ctx) -> Task<Msg> {
+        Task::perform(blocking(check), Msg::Checked)
     }
 
     fn update(&mut self, msg: Msg, _c: Ctx, _config: &mut ConfigStore) -> Task<Msg> {
         match msg {
             Msg::Loaded(generation, snapshot) => {
                 if self.generation.is_current(generation) {
-                    self.loading = false;
+                    self.loaded = true;
                     self.snapshot = Some(*snapshot);
+                    return Task::batch(PARTS.map(|part| self.finish(part)));
+                }
+            }
+            Msg::Followed(part, change) => {
+                if self.parts[part as usize].follow(change) {
+                    return self.read(part);
+                }
+            }
+            Msg::Read(part, generation, reading) => {
+                if self.parts[part as usize].generation.is_current(generation) {
+                    let snapshot = self.snapshot.get_or_insert_default();
+                    match reading {
+                        Some(Reading::Network(state)) => snapshot.network = state,
+                        Some(Reading::Sound(state)) => snapshot.audio = state,
+                        Some(Reading::Power(state)) => snapshot.power = state,
+                        None => {}
+                    }
+                    return self.finish(part);
+                }
+            }
+            Msg::Listed(generation, state) => {
+                if self.parts[Part::Network as usize].generation.is_current(generation)
+                    && let Some((snapshot, state)) = self.snapshot.as_mut().zip(state)
+                {
+                    snapshot.network = state;
+                }
+            }
+            Msg::Checked(found) => {
+                if let Some((snapshot, (disk, toolkits))) = self.snapshot.as_mut().zip(found) {
+                    snapshot.disk = disk;
+                    snapshot.toolkits = Some(toolkits);
                 }
             }
             Msg::Toggle(problem) => {
@@ -402,7 +536,7 @@ impl Pane for Page {
         let t = c.theme;
         let problems = self.problems(config);
         let attention = if problems.is_empty() {
-            self.snapshot.as_ref().map(|_| {
+            self.overview().map(|_| {
                 Group::new(t)
                     .title(c.t(T::Attention))
                     .push(
@@ -425,7 +559,7 @@ impl Pane for Page {
         if let Some(attention) = attention {
             page = page.push(attention);
         }
-        let Some(snapshot) = &self.snapshot else {
+        let Some(snapshot) = self.overview() else {
             return page.push(widgets::spinner_label(t, c.t(T::Loading))).into();
         };
         let mut tiles = vec![network_tile(&c, &snapshot.network), sound_tile(&c, &snapshot.audio)];
@@ -446,6 +580,7 @@ impl Pane for Page {
                 };
                 let age = glide_sdk::i18n::ago(change.age_seconds(now), c.lang);
                 let enabled = !config.is_dirty()
+                    && !config.is_saving()
                     && matches!(
                         config.history().prepare_undo(index, change.after.as_deref()),
                         crate::services::history::Undo::Ready(_)
@@ -567,6 +702,7 @@ mod tests {
                 disk: Some(disk()),
                 toolkits: None,
             }),
+            loaded: true,
             ..Page::default()
         };
         let c = context(Appearance::Light);
@@ -634,7 +770,7 @@ mod tests {
             disk: Some(disk()),
             toolkits: None,
         };
-        let page = Page { snapshot: Some(snapshot), ..Page::default() };
+        let page = Page { snapshot: Some(snapshot), loaded: true, ..Page::default() };
         let mut config = ConfigStore::with_backend(crate::services::config::Backend::memory_from_toml(""));
         config.set_accent(Accent::Malachite);
         config.save_dirty().expect("save preview history");

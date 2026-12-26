@@ -4,15 +4,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget as sdk;
 use iced::widget::{column, container, mouse_area, row, space};
-use iced::{Alignment, Element, Fill, Task, mouse};
+use iced::{Alignment, Element, Fill, Subscription, Task, mouse};
 
 use super::common::{error_banner, switch_row};
 use super::{Ctx, Pane};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
 use crate::services::audio::{self, AudioState, Device, MeterEvent, SINK, SOURCE, Stream, TestSound};
+use crate::services::bus::Follow;
 use crate::services::config::{ConfigStore, DEFAULT_MAX_VOLUME};
-use crate::services::run::{Debounce, Generation, blocking};
+use crate::services::run::{Debounce, Generation, Jobs, blocking};
 use crate::theme::{self, ThemeState};
 use crate::widgets::{self, Group, Row};
 
@@ -65,7 +66,7 @@ impl Channel {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(AudioState),
-    Refresh,
+    Followed(Follow),
     Volume(Channel, f64),
     Release(Channel),
     Settle(Channel, u64),
@@ -95,7 +96,7 @@ pub fn max_volume(config: &ConfigStore) -> f32 {
     pct / 100.0
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct Slider {
     value: Option<f32>,
     in_flight: bool,
@@ -126,7 +127,7 @@ struct Meter {
 #[derive(Debug, Default)]
 pub struct Page {
     state: AudioState,
-    loading: bool,
+    jobs: Jobs,
     loaded: bool,
     output: Slider,
     input: Slider,
@@ -158,10 +159,9 @@ impl Pane for Page {
         "вхід",
         "баланс",
     ];
-    const POLLS: bool = true;
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
-        if self.loaded || self.loading {
+        if self.loaded || self.jobs.loading {
             return Task::none();
         }
         self.refresh()
@@ -184,7 +184,7 @@ impl Pane for Page {
                 }
             }
             Msg::Loaded(state) => {
-                self.loading = false;
+                let missed = self.jobs.loaded();
                 self.loaded = true;
                 self.state = state;
                 for channel in [Channel::Output, Channel::Input] {
@@ -196,8 +196,15 @@ impl Pane for Page {
                 if !self.stream.dragging && !self.stream.in_flight {
                     self.stream.value = None;
                 }
+                if missed {
+                    return self.refresh();
+                }
             }
-            Msg::Refresh => return self.refresh(),
+            Msg::Followed(change) => {
+                if self.jobs.follow(change) {
+                    return self.refresh();
+                }
+            }
             Msg::Volume(channel, value) => {
                 let value = value as f32;
                 let slider = self.slider(channel);
@@ -337,7 +344,7 @@ impl Pane for Page {
         let max = max_volume(config);
         let t = c.theme;
         if !self.state.available {
-            return if self.loading || !self.loaded {
+            return if self.jobs.loading || !self.loaded {
                 widgets::empty_state(t, Icon::Volume, c.t(K::Loading), "")
             } else {
                 widgets::empty_state(t, Icon::VolumeMute, c.t(K::SoundUnavailable), c.t(K::SoundUnavailableHint))
@@ -378,18 +385,25 @@ impl Pane for Page {
         page.into()
     }
 
-    fn tick(&mut self, _c: Ctx) -> Task<Msg> {
-        self.refresh()
+    fn sidebar_status(&self, c: Ctx) -> Option<String> {
+        self.loaded.then(|| super::home::sound_status(&c, &self.state).unwrap_or_default())
+    }
+
+    fn changes(&self) -> Subscription<Msg> {
+        audio::changes().map(Msg::Followed)
     }
 }
 
 impl Page {
     fn refresh(&mut self) -> Task<Msg> {
-        if self.loading || self.output.dragging || self.input.dragging || self.stream.dragging || self.balance.is_some()
+        if self.output.dragging
+            || self.input.dragging
+            || self.stream.dragging
+            || self.balance.is_some()
+            || self.jobs.start_loading().is_none()
         {
             return Task::none();
         }
-        self.loading = true;
         Task::perform(blocking(audio::read), |state| Msg::Loaded(state.unwrap_or_default()))
     }
 
@@ -452,8 +466,8 @@ impl Page {
     ) -> Element<'a, Msg> {
         let t = c.theme;
         let (level, slider, title, glyph, muted_glyph) = match channel {
-            Channel::Output => (self.state.output, self.output, K::Output, Icon::Volume, Icon::VolumeMute),
-            Channel::Input => (self.state.input, self.input, K::Input, Icon::Mic, Icon::MicMute),
+            Channel::Output => (self.state.output, &self.output, K::Output, Icon::Volume, Icon::VolumeMute),
+            Channel::Input => (self.state.input, &self.input, K::Input, Icon::Mic, Icon::MicMute),
         };
         let row = match level {
             Some(level) => volume_row(

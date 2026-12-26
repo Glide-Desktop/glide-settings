@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
+
 use glide_config::passwords::{CLEAR_CHOICES, ClickAction, LOCK_CHOICES, Prefs};
 use glide_sdk::widget as sdk;
 use iced::widget::column;
 use iced::{Element, Task};
 
-use super::common::{Choice, presets, toggle};
+use super::common::{Choice, error_banner, presets, toggle};
 use super::{Ctx, Pane, Panel};
 use crate::icons::Icon;
 use crate::services::config::ConfigStore;
@@ -69,6 +71,7 @@ impl std::fmt::Display for Action {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(Box<Prefs>),
+    Saved(Option<Result<Box<Prefs>, String>>),
     Installed(bool),
     Offer(bool),
     Typing(bool),
@@ -87,6 +90,9 @@ pub enum Msg {
 pub struct Page {
     prefs: Option<Prefs>,
     installed: bool,
+    saving: bool,
+    waiting: VecDeque<Msg>,
+    error: Option<String>,
 }
 
 fn click_label(c: &Ctx, action: ClickAction) -> String {
@@ -120,14 +126,44 @@ fn launch() -> Result<String, String> {
         .map_err(|err| format!("glide-passwords: {err}"))
 }
 
+fn apply(msg: &Msg, prefs: &mut Prefs) {
+    match msg {
+        Msg::Offer(on) => prefs.offer = *on,
+        Msg::Typing(on) => prefs.type_fallback = *on,
+        Msg::Click(action) => prefs.click = action.value,
+        Msg::ClearAfter(choice) => prefs.clear_after = u32::try_from(choice.value).unwrap_or(0),
+        Msg::Private(on) => prefs.private_clipboard = *on,
+        Msg::LockAfter(choice) => prefs.lock_after = u32::try_from(choice.value).unwrap_or(0),
+        Msg::Service(on) => prefs.secret_service = *on,
+        Msg::Leaks(on) => prefs.leak_check = *on,
+        _ => {}
+    }
+}
+
 impl Page {
-    fn change(&mut self, edit: impl Fn(&mut Prefs)) {
-        let prefs = Prefs::update(&edit).unwrap_or_else(|_| {
-            let mut prefs = self.prefs.clone().unwrap_or_else(Prefs::load);
-            edit(&mut prefs);
-            prefs
-        });
-        self.prefs = Some(prefs);
+    pub(crate) const fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    fn change(&mut self, msg: Msg) -> Task<Msg> {
+        if self.saving {
+            self.waiting.push_back(msg);
+            return Task::none();
+        }
+        self.saving = true;
+        self.error = None;
+        let save = move || Prefs::update(|prefs| apply(&msg, prefs)).map(Box::new).map_err(|err| err.to_string());
+        Task::perform(blocking(save), Msg::Saved)
+    }
+
+    fn saved(&mut self, saved: Option<Result<Box<Prefs>, String>>) -> Task<Msg> {
+        self.saving = false;
+        match saved {
+            Some(Ok(prefs)) => self.prefs = Some(*prefs),
+            Some(Err(error)) => self.error = Some(error),
+            None => {}
+        }
+        self.waiting.pop_front().map_or_else(Task::none, |next| self.change(next))
     }
 }
 
@@ -161,16 +197,15 @@ impl Pane for Page {
         match msg {
             Msg::Loaded(prefs) => self.prefs = Some(*prefs),
             Msg::Installed(installed) => self.installed = installed,
-            Msg::Offer(on) => self.change(|prefs| prefs.offer = on),
-            Msg::Typing(on) => self.change(|prefs| prefs.type_fallback = on),
-            Msg::Click(action) => self.change(|prefs| prefs.click = action.value),
-            Msg::ClearAfter(choice) => {
-                self.change(|prefs| prefs.clear_after = u32::try_from(choice.value).unwrap_or(0));
-            }
-            Msg::Private(on) => self.change(|prefs| prefs.private_clipboard = on),
-            Msg::LockAfter(choice) => self.change(|prefs| prefs.lock_after = u32::try_from(choice.value).unwrap_or(0)),
-            Msg::Service(on) => self.change(|prefs| prefs.secret_service = on),
-            Msg::Leaks(on) => self.change(|prefs| prefs.leak_check = on),
+            Msg::Saved(saved) => return self.saved(saved),
+            Msg::Offer(_)
+            | Msg::Typing(_)
+            | Msg::Click(_)
+            | Msg::ClearAfter(_)
+            | Msg::Private(_)
+            | Msg::LockAfter(_)
+            | Msg::Service(_)
+            | Msg::Leaks(_) => return self.change(msg),
             Msg::OpenApp => return Task::perform(blocking(launch), Msg::Opened),
             Msg::Opened(_) | Msg::Open(_) => {}
         }
@@ -235,9 +270,15 @@ impl Pane for Page {
                     .suffix(toggle(c, prefs.private_clipboard, Msg::Private))
                     .build(),
             );
-        column![hero, autofill.build(), clipboard.build(), locking(&c, prefs, &defaults)]
-            .spacing(theme::SECTION_GAP)
-            .into()
+        column![
+            error_banner(t, self.error.as_deref()),
+            hero,
+            autofill.build(),
+            clipboard.build(),
+            locking(&c, prefs, &defaults)
+        ]
+        .spacing(theme::SECTION_GAP)
+        .into()
     }
 }
 
@@ -301,4 +342,24 @@ fn locking<'a>(c: &Ctx, prefs: &Prefs, defaults: &Prefs) -> Element<'a, Msg> {
                 .build(),
         )
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_change_is_shown_and_does_not_hold_back_the_next_one() {
+        let mut page = Page { prefs: Some(Prefs::default()), ..Page::default() };
+        let _ = page.change(Msg::Private(false));
+        let _ = page.change(Msg::Leaks(false));
+        assert_eq!((page.saving, page.waiting.len()), (true, 1));
+        let _ = page.saved(Some(Err("refused".into())));
+        assert_eq!(page.prefs, Some(Prefs::default()));
+        assert_eq!((page.saving, page.waiting.len()), (true, 0));
+        let mut next = Prefs::default();
+        apply(&Msg::Leaks(!next.leak_check), &mut next);
+        let _ = page.saved(Some(Ok(Box::new(next.clone()))));
+        assert_eq!((page.saving, page.prefs), (false, Some(next)));
+    }
 }

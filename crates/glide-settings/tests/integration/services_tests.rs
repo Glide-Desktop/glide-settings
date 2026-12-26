@@ -55,6 +55,14 @@ fn wpctl_volume_reports_level_and_mute() {
     let level = audio::parse_volume("Volume: 1.00").expect("parses");
     assert!(!level.muted);
     assert!(audio::parse_volume("garbage").is_none());
+    assert!(
+        ["sink #3", "sink-input #7", "source #4", "server"]
+            .iter()
+            .all(|object| audio::is_change(&format!("Event 'change' on {object}")))
+    );
+    assert!(
+        ["client #9", "source-output #2"].iter().all(|object| !audio::is_change(&format!("Event 'new' on {object}")))
+    );
 }
 
 #[test]

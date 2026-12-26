@@ -27,6 +27,18 @@ pub struct Snapshot {
 }
 
 #[must_use]
+pub(crate) fn follow(previous: Snapshot) -> Snapshot {
+    let found = daemon().ok().and_then(|daemon| Some((daemon.status().ok()?, daemon)));
+    match found {
+        Some((status, daemon)) if status.state == previous.status.state => {
+            let networks = if status.state.is_connected() { daemon.networks().unwrap_or_default() } else { Vec::new() };
+            Snapshot { status, networks, ..previous }
+        }
+        _ => snapshot(true),
+    }
+}
+
+#[must_use]
 pub fn snapshot(full: bool) -> Snapshot {
     let Ok(daemon) = daemon() else {
         return Snapshot { status: nb::Status::unavailable(), ..Snapshot::default() };

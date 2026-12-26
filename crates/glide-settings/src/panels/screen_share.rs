@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use glide_config::permissions::Access;
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget as sdk;
@@ -71,7 +73,7 @@ impl Page {
             return Task::none();
         }
         self.loading = true;
-        Task::perform(blocking(privacy::read), |state| Msg::Loaded(Box::new(state.unwrap_or_default())))
+        Task::perform(blocking(privacy::read_live), |state| Msg::Loaded(Box::new(state.unwrap_or_default())))
     }
 
     fn programs(&self, c: &Ctx) -> Element<'_, Msg> {
@@ -122,7 +124,7 @@ impl Pane for Page {
         "запис екрана",
         "поділитися екраном",
     ];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(4));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         self.reload()

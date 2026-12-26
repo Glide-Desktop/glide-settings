@@ -17,6 +17,7 @@ fn notification_settings_write_the_keys_the_compositor_reads() {
     let _ = app.update(Message::Notifications(Msg::Schedule(true)));
     let _ = app.update(Message::Notifications(Msg::From("23:15".to_string())));
     let _ = app.update(Message::Notifications(Msg::To("7:5".to_string())));
+    let _ = app.update(Message::Notifications(Msg::CommitClock));
     let _ = app.update(Message::Notifications(Msg::AllowCritical(false)));
     let _ = app.update(banners("org.telegram.desktop", "Telegram", false));
     let _ = app.update(banners("Steam", "Steam", false));

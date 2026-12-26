@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use glide_bus::Proxy;
+
+use super::bus::{self, Bus, Source};
 use super::run;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,10 +236,21 @@ pub fn pick_charge_limit(devices: Vec<UpowerDevice>) -> Option<ChargeLimit> {
 }
 
 const UPOWER: &str = "org.freedesktop.UPower";
+const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
+const OLD_PROFILES: &str = "net.hadess.PowerProfiles";
+
+pub(crate) const CHANGES: Source =
+    Source { bus: Bus::System, services: &[UPOWER, PROFILES], filters: &["path_namespace='/org/freedesktop/UPower'"] };
+
+fn read_profile() -> Option<String> {
+    let bus = bus::system().ok()?;
+    [(PROFILES, "/org/freedesktop/UPower/PowerProfiles"), (OLD_PROFILES, "/net/hadess/PowerProfiles")]
+        .into_iter()
+        .find_map(|(service, path)| Proxy::new(&bus, service, path, service).ok()?.get_property("ActiveProfile").ok())
+}
 
 fn read_upower_devices() -> Option<Vec<UpowerDevice>> {
-    use glide_bus::{Connection, Proxy};
-    let bus = Connection::system().ok()?;
+    let bus = bus::system().ok()?;
     let manager = Proxy::new(&bus, UPOWER, "/org/freedesktop/UPower", UPOWER).ok()?;
     let paths: Vec<zbus::OwnedObjectPath> = manager.call("EnumerateDevices", &()).ok()?;
     let devices = paths
@@ -335,9 +349,9 @@ pub(crate) fn read_state() -> PowerState {
     if state.battery.is_some() {
         state.charge_limit = read_upower_devices().and_then(pick_charge_limit);
     }
-    if let Some(text) = run::output("powerprofilesctl", &["get"]) {
+    if let Some(key) = read_profile() {
         state.profiles_available = true;
-        state.profile = Profile::from_key(&text);
+        state.profile = Profile::from_key(&key);
     }
     state
 }

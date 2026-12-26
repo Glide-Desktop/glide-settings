@@ -169,9 +169,13 @@ fn locale_keywords_become_formats_and_previews() {
     assert_eq!(locale::format_number(1_234_567.891, 2, &formats), "1,234,567.89");
     assert_eq!(locale::format_money(1234.5, &formats), "$1,234.50");
     let when = tz::civil(tz::from_civil(2026, 9, 24, 14, 5, 9));
-    assert_eq!(locale::strftime(&formats.date, &when, &formats, "EEST"), "09/24/2026");
-    assert_eq!(locale::strftime(&formats.time, &when, &formats, "EEST"), "02:05:09 PM");
-    assert_eq!(locale::strftime(&formats.date_time, &when, &formats, "EEST"), "Thu 24 Sep 2026 02:05:09 PM EEST");
+    let kyiv = glide_settings::services::tz::LocalType { offset: 10_800, dst: true, abbr: "EEST".into() };
+    let west = glide_settings::services::tz::LocalType { offset: -12_600, dst: false, abbr: "NST".into() };
+    assert_eq!(locale::strftime("%C %z", &when, &formats, &kyiv), "20 +0300");
+    assert_eq!(locale::strftime("%z", &when, &formats, &west), "-0330");
+    assert_eq!(locale::strftime(&formats.date, &when, &formats, &kyiv), "09/24/2026");
+    assert_eq!(locale::strftime(&formats.time, &when, &formats, &kyiv), "02:05:09 PM");
+    assert_eq!(locale::strftime(&formats.date_time, &when, &formats, &kyiv), "Thu 24 Sep 2026 02:05:09 PM EEST");
     assert_eq!(locale::display_name(Some(&formats), "en_US.UTF-8"), "American English (United States)");
     let mut uk = formats;
     uk.thousands_sep = String::from("\u{a0}");
@@ -317,10 +321,10 @@ fn autostart_scan_prefers_user_overrides() {
 
 #[test]
 fn df_output_drops_pseudo_file_systems() {
-    let text = "Filesystem Type 1B-blocks Used Avail Mounted on\n/dev/nvme0n1p2 ext4 500000 200000 300000 /\ntmpfs tmpfs 100 1 99 /tmp\n/dev/nvme0n1p1 vfat 1000 100 900 /boot\n/dev/sda1 btrfs 9000 3000 6000 /mnt/My Disk\n/dev/nvme0n1p2 ext4 500000 200000 300000 /home\n";
+    let text = "Filesystem Type 1B-blocks Used Avail Mounted on\n/dev/nvme0n1p2 ext4 500000 200000 300000 /\ntmpfs tmpfs 100 1 99 /tmp\n/dev/nvme0n1p1 vfat 1000 100 900 /boot\n/dev/sda1 btrfs 9000 3000 6000 /mnt/My Disk\n/dev/sdb1 vfat 9000 3000 6000 /run/media/me/USB\n/dev/sdc1 vfat 9 3 6 /run/other\n/dev/sdd1 ext4 9 3 6 /snapshots\n/dev/nvme0n1p2 ext4 500000 200000 300000 /home\n";
     let volumes = storage::parse_volumes(text);
     let mounts: Vec<&str> = volumes.iter().map(|v| v.mount.as_str()).collect();
-    assert_eq!(mounts, vec!["/", "/boot", "/mnt/My Disk"]);
+    assert_eq!(mounts, vec!["/", "/boot", "/snapshots", "/mnt/My Disk", "/run/media/me/USB"]);
     assert!((volumes[0].fraction() - 0.4).abs() < 1e-6);
 }
 

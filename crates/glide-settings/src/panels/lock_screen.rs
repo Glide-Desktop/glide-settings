@@ -41,6 +41,7 @@ mod tr {
         Protection => "Protection from guessing", "Захист від підбору";
         ProtectionHint => "System values, shown for reference", "Системні значення, лише для перегляду";
         Attempts => "After {n} wrong passwords the account is locked for {t}", "Після {n} хибних паролів обліковий запис блокується на {t}";
+        AttemptsForGood => "After {n} wrong passwords the account stays locked until an administrator unlocks it", "Після {n} хибних паролів обліковий запис лишається заблокованим, доки його не розблокує адміністратор";
         AttemptsHint => "Set in /etc/security/faillock.conf", "Задається в /etc/security/faillock.conf";
         Pam => "Password check is set up", "Перевірку пароля налаштовано";
         PamHint => "PAM service {s}", "Служба PAM {s}";
@@ -60,12 +61,12 @@ const PAM_DIRS: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Faillock {
     pub deny: u32,
-    pub unlock_seconds: u32,
+    pub unlock_seconds: Option<u32>,
 }
 
 impl Default for Faillock {
     fn default() -> Self {
-        Self { deny: 3, unlock_seconds: 600 }
+        Self { deny: 3, unlock_seconds: Some(600) }
     }
 }
 
@@ -74,10 +75,11 @@ pub fn parse_faillock(text: &str) -> Faillock {
     let mut found = Faillock::default();
     for line in text.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
         let Some((key, value)) = line.split_once('=') else { continue };
-        let Ok(value) = value.trim().parse::<u32>() else { continue };
-        match key.trim() {
-            "deny" => found.deny = value,
-            "unlock_time" => found.unlock_seconds = value,
+        let value = value.trim();
+        match (key.trim(), value.parse::<u32>()) {
+            ("deny", Ok(deny)) => found.deny = deny,
+            ("unlock_time", Ok(seconds)) => found.unlock_seconds = (seconds > 0).then_some(seconds),
+            ("unlock_time", Err(_)) if value == "never" => found.unlock_seconds = None,
             _ => {}
         }
     }
@@ -133,10 +135,10 @@ pub fn blank_label(c: &Ctx, seconds: i64) -> String {
 }
 
 fn faillock_line(c: &Ctx, faillock: Faillock) -> String {
-    let minutes = faillock.unlock_seconds.div_ceil(60);
-    c.t(T::Attempts)
-        .replace("{n}", &faillock.deny.to_string())
-        .replace("{t}", &format!("{minutes} {}", c.t(T::Minutes)))
+    let deny = faillock.deny.to_string();
+    let Some(seconds) = faillock.unlock_seconds else { return c.t(T::AttemptsForGood).replace("{n}", &deny) };
+    let minutes = seconds.div_ceil(60);
+    c.t(T::Attempts).replace("{n}", &deny).replace("{t}", &format!("{minutes} {}", c.t(T::Minutes)))
 }
 
 impl Pane for Page {
@@ -290,8 +292,10 @@ mod tests {
 
     #[test]
     fn faillock_reads_the_uncommented_values_and_keeps_the_pam_defaults_otherwise() {
-        assert_eq!(parse_faillock(""), Faillock { deny: 3, unlock_seconds: 600 });
+        assert_eq!(parse_faillock(""), Faillock { deny: 3, unlock_seconds: Some(600) });
         let text = "# deny = 9\ndeny = 5\n unlock_time = 900\nsilent\n";
-        assert_eq!(parse_faillock(text), Faillock { deny: 5, unlock_seconds: 900 });
+        assert_eq!(parse_faillock(text), Faillock { deny: 5, unlock_seconds: Some(900) });
+        assert_eq!(parse_faillock("unlock_time = 0").unlock_seconds, None);
+        assert_eq!(parse_faillock("unlock_time = never").unlock_seconds, None);
     }
 }

@@ -36,6 +36,8 @@ pub mod vpn;
 pub mod wallpaper;
 pub mod windows;
 
+use std::time::Duration;
+
 use iced::{Color, Element, Subscription, Task};
 
 use crate::i18n::{Key, Lang, Text};
@@ -69,7 +71,7 @@ pub trait Pane: Default {
     type Msg: std::fmt::Debug + Clone + Send + 'static;
 
     const KEYWORDS: &'static [&'static str] = &[];
-    const POLLS: bool = false;
+    const POLLS: Option<Duration> = None;
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Self::Msg> {
         Task::none()
@@ -85,6 +87,10 @@ pub trait Pane: Default {
         Task::none()
     }
 
+    fn resume(&mut self, c: Ctx) -> Task<Self::Msg> {
+        self.tick(c)
+    }
+
     fn event(&mut self, _event: PageEvent, _c: Ctx) -> Task<Self::Msg> {
         Task::none()
     }
@@ -94,6 +100,10 @@ pub trait Pane: Default {
     }
 
     fn subscription(&self) -> Subscription<Self::Msg> {
+        Subscription::none()
+    }
+
+    fn changes(&self) -> Subscription<Self::Msg> {
         Subscription::none()
     }
 
@@ -165,7 +175,7 @@ macro_rules! declare_panels {
             }
 
             #[must_use]
-            pub(crate) const fn polls(self) -> bool {
+            pub(crate) const fn polls(self) -> Option<Duration> {
                 match self {
                     $(Self::$variant => <$module::Page as Pane>::POLLS,)*
                 }

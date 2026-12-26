@@ -381,14 +381,20 @@ fn mouse_settings_write_input_keys() {
 fn night_light_times_are_only_stored_when_valid() {
     use glide_settings::panels::night_light::Msg;
     let mut app = app("");
+    let _ = app.update(Message::PanelSelected(Panel::NightLight));
     let _ = app.update(Message::NightLight(Msg::NightSchedule(true)));
     let _ = app.update(Message::NightLight(Msg::NightFrom(String::from("21:3"))));
+    let _ = app.update(Message::NightLight(Msg::CommitNight));
     assert_eq!(app.config().night_light_from(), "20:00");
     let _ = app.update(Message::NightLight(Msg::NightFrom(String::from("21:30"))));
+    assert_eq!(app.config().night_light_from(), "20:00", "a time is not applied while it is typed");
+    let _ = app.update(Message::NightLight(Msg::CommitNight));
     assert_eq!(app.config().night_light_from(), "21:30");
     let _ = app.update(Message::NightLight(Msg::NightTo(String::from("25:00"))));
+    let _ = app.update(Message::NightLight(Msg::CommitNight));
     assert_eq!(app.config().night_light_to(), "07:00");
     let _ = app.update(Message::NightLight(Msg::NightTo(String::from("06:15"))));
+    let _ = app.update(Message::PanelSelected(Panel::Appearance));
     assert_eq!(app.config().night_light_to(), "06:15");
     assert!(app.config().night_light_schedule());
 }
@@ -910,17 +916,12 @@ fn over_amplification_toggles_max_volume() {
 fn icon_theme_and_font_choices_are_written_and_cleared() {
     use glide_settings::panels::appearance::{Choice, Msg};
     let mut app = app("");
-    let _ = app.update(Message::Appearance(Msg::IconTheme(Choice {
-        value: Some(String::from("Papirus")),
-        label: String::from("Papirus"),
-    })));
-    let _ = app.update(Message::Appearance(Msg::Font(Choice {
-        value: Some(String::from("Inter")),
-        label: String::from("Inter"),
-    })));
+    let _ = app
+        .update(Message::Appearance(Msg::IconTheme(Choice { value: Some("Papirus".into()), label: "Papirus".into() })));
+    let _ = app.update(Message::Appearance(Msg::Font(Choice { value: Some("Inter".into()), label: "Inter".into() })));
     assert_eq!(app.config().get_str("dock", "icon-theme"), Some("Papirus"));
     assert_eq!(app.config().get_str("general", "font-family"), Some("Inter"));
-    let _ = app.update(Message::Appearance(Msg::Font(Choice { value: None, label: String::from("Default") })));
+    let _ = app.update(Message::Appearance(Msg::Font(Choice { value: None, label: "Default".into() })));
     assert_eq!(app.config().get_str("general", "font-family"), None);
 }
 
@@ -1272,4 +1273,9 @@ fn search_shortcuts_work_on_non_latin_keyboard_layouts_and_recording_stops_on_pa
     assert!(app.is_recording());
     let _ = app.update(Message::PanelSelected(Panel::Appearance));
     assert!(!app.is_recording());
+
+    let _ = app.update(Message::CategorySelected(glide_settings::panels::Category::Keyboard));
+    let _ = app.update(Message::Shortcuts(Msg::Edit(0)));
+    let _ = app.update(Message::Shortcuts(Msg::Record));
+    assert!(app.is_recording());
 }

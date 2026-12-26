@@ -1,13 +1,16 @@
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use iced::Subscription;
+use iced::futures::SinkExt;
 use iced::futures::channel::mpsc;
 use serde_json::Value;
 
+use super::bus::{self, Follow};
 use super::run;
 
 pub const SINK: &str = "@DEFAULT_AUDIO_SINK@";
@@ -280,13 +283,25 @@ pub fn meter_level(samples: &[u8]) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0) as f32
 }
 
+fn read_level(target: &str) -> Option<Level> {
+    run::output("wpctl", &["get-volume", target]).as_deref().and_then(parse_volume)
+}
+
 #[must_use]
-pub fn read() -> AudioState {
+pub(crate) fn read_output() -> AudioState {
     let Some(status) = run::output("wpctl", &["status"]) else {
         return AudioState::default();
     };
     let (sinks, sources) = parse_status(&status);
-    let level = |target: &str| run::output("wpctl", &["get-volume", target]).as_deref().and_then(parse_volume);
+    AudioState { available: true, output: read_level(SINK), sinks, sources, ..AudioState::default() }
+}
+
+#[must_use]
+pub fn read() -> AudioState {
+    let state = read_output();
+    if !state.available {
+        return state;
+    }
     let pactl = run::available("pactl");
     let streams = pactl.then(|| run::output("pactl", &["-f", "json", "list", "sink-inputs"])).flatten();
     let stereo = if pactl {
@@ -304,17 +319,66 @@ pub fn read() -> AudioState {
         stream.icon = stream.icon_name.as_ref().and_then(|name| icons.get(name)).cloned();
     }
     AudioState {
-        available: true,
-        output: level(SINK),
-        input: level(SOURCE),
-        sinks,
-        sources,
+        input: read_level(SOURCE),
         streams_supported,
         streams,
         stereo,
         player,
         meter: run::available("parec"),
+        ..state
     }
+}
+
+struct Listener(Child);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[must_use]
+pub fn is_change(line: &str) -> bool {
+    [" on sink #", " on sink-input #", " on source #", " on server"].iter().any(|object| line.contains(object))
+}
+
+fn listen() -> Option<(Listener, mpsc::UnboundedReceiver<String>)> {
+    let mut child = Command::new("pactl")
+        .arg("subscribe")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let lines = BufReader::new(child.stdout.take()?).lines();
+    let (sender, receiver) = mpsc::unbounded();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok).filter(|line| is_change(line)) {
+            if sender.unbounded_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Some((Listener(child), receiver))
+}
+
+pub(crate) fn changes() -> Subscription<Follow> {
+    Subscription::run(|| {
+        iced::stream::channel(1, async move |mut out| {
+            let mut first = Follow::Started;
+            loop {
+                if let Some((_listener, events)) = listen() {
+                    bus::relay(events, first, &mut out).await;
+                } else {
+                    let _ = out.send(first).await;
+                }
+                first = Follow::Changed;
+                bus::pause(bus::RETRY).await;
+            }
+        })
+    })
 }
 
 pub(crate) fn set_volume(target: &str, volume: f32) -> Result<String, String> {

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use glide_config::toolkits::{QtTheme, Support};
 use glide_sdk::theme::TextStyle;
@@ -104,8 +104,8 @@ pub enum Msg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
-    pub value: Option<String>,
-    pub label: String,
+    pub value: Option<Arc<str>>,
+    pub label: Arc<str>,
 }
 
 impl std::fmt::Display for Choice {
@@ -114,10 +114,15 @@ impl std::fmt::Display for Choice {
     }
 }
 
-fn choices(default_label: &str, values: &[String]) -> Vec<Choice> {
-    std::iter::once(Choice { value: None, label: default_label.to_string() })
-        .chain(values.iter().map(|value| Choice { value: Some(value.clone()), label: value.clone() }))
-        .collect()
+impl Choice {
+    fn named(value: &str) -> Self {
+        let label: Arc<str> = value.into();
+        Self { value: Some(label.clone()), label }
+    }
+}
+
+fn choices(default_label: &str, values: &[Choice]) -> Vec<Choice> {
+    std::iter::once(Choice { value: None, label: default_label.into() }).chain(values.iter().cloned()).collect()
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -130,9 +135,9 @@ enum ToolkitStatus {
 
 #[derive(Debug, Default)]
 pub struct Page {
-    icon_themes: Vec<String>,
-    cursor_themes: Vec<String>,
-    fonts: Vec<String>,
+    icon_themes: Vec<Choice>,
+    cursor_themes: Vec<Choice>,
+    fonts: Vec<Choice>,
     loaded: bool,
     speed: Option<f64>,
     settle: Debounce,
@@ -229,9 +234,10 @@ impl Pane for Page {
             }
             Msg::RespectSystem(respect) => config.set_bool("animations", "respect-system", respect),
             Msg::Assets(icons, cursors, fonts) => {
-                self.icon_themes = icons;
-                self.cursor_themes = cursors;
-                self.fonts = fonts;
+                let named = |values: Vec<String>| values.iter().map(|value| Choice::named(value)).collect();
+                self.icon_themes = named(icons);
+                self.cursor_themes = named(cursors);
+                self.fonts = named(fonts);
             }
             Msg::IconTheme(choice) => {
                 config.set_optional_str("dock", "icon-theme", choice.value.as_deref());
@@ -610,7 +616,7 @@ impl Page {
     fn fonts_group<'a>(&'a self, c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
         let t = c.theme;
         let icon_theme = config.optional_str("dock", "icon-theme");
-        let (options, selected) = pick(choices(c.t(K::SystemDefault), &self.icon_themes), icon_theme.clone());
+        let (options, selected) = pick(choices(c.t(K::SystemDefault), &self.icon_themes), icon_theme.as_deref());
         let strip: Element<'a, Msg> = if self.preview.is_empty() {
             text(c.t(tr::Key::NoIcons), TextStyle::CAP).color(t.fg_3()).into()
         } else {
@@ -620,9 +626,9 @@ impl Page {
                 .into()
         };
         let cursor_theme = config.optional_str("general", "cursor-theme");
-        let (cursors, cursor) = pick(choices(c.t(K::SystemDefault), &self.cursor_themes), cursor_theme.clone());
+        let (cursors, cursor) = pick(choices(c.t(K::SystemDefault), &self.cursor_themes), cursor_theme.as_deref());
         let family = config.optional_str("general", "font-family");
-        let (fonts, font_choice) = pick(choices(c.t(K::SystemDefault), &self.fonts), family.clone());
+        let (fonts, font_choice) = pick(choices(c.t(K::SystemDefault), &self.fonts), family.as_deref());
         let font = family.as_deref().map_or(iced::Font::DEFAULT, |name| iced::Font::with_name(interned(name)));
         let rendering_changed = self.rendering.is_some_and(|rendering| rendering != DEFAULT_RENDERING);
         let changed = [icon_theme.is_some(), family.is_some(), cursor_theme.is_some(), rendering_changed]
@@ -876,12 +882,12 @@ fn schedule_group<'a>(c: &Ctx) -> Element<'a, Msg> {
         .build()
 }
 
-fn pick(options: Vec<Choice>, current: Option<String>) -> (Vec<Choice>, Option<Choice>) {
+fn pick(options: Vec<Choice>, current: Option<&str>) -> (Vec<Choice>, Option<Choice>) {
     let selected = options
         .iter()
-        .find(|choice| choice.value == current)
+        .find(|choice| choice.value.as_deref() == current)
         .cloned()
-        .or_else(|| current.map(|value| Choice { label: value.clone(), value: Some(value) }))
+        .or_else(|| current.map(Choice::named))
         .or_else(|| options.first().cloned());
     (options, selected)
 }

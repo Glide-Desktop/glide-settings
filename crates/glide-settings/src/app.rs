@@ -11,8 +11,9 @@ use crate::panels::{
     night_light, notifications, passwords, power, printers, privacy, region, screen_share, search, shortcuts, sound,
     startup, storage, topbar, users, vpn, wallpaper, windows, with_panels,
 };
+use crate::services::bus::{self, Bus, Source};
 use crate::services::config::ConfigFault;
-use crate::services::config::ConfigStore;
+use crate::services::config::{ConfigStore, Saved};
 use crate::services::ipc::{self, IpcEvent, ReloadError};
 use crate::services::run::{Generation, blocking};
 use crate::services::system;
@@ -35,6 +36,7 @@ macro_rules! declare_pages {
             ClearSearch,
             SelectNext,
             SelectPrevious,
+            Saved(Option<Saved>),
             Reloaded(Option<Result<(), ReloadError>>),
             Ipc(IpcEvent),
             Tick,
@@ -67,6 +69,13 @@ macro_rules! declare_pages {
                 let c = self.ctx();
                 match panel {
                     $(Panel::$variant => Pane::tick(&mut self.pages.$module, c).map(Message::$variant),)*
+                }
+            }
+
+            fn resume_page(&mut self, panel: Panel) -> Task<Message> {
+                let c = self.ctx();
+                match panel {
+                    $(Panel::$variant => Pane::resume(&mut self.pages.$module, c).map(Message::$variant),)*
                 }
             }
 
@@ -103,8 +112,14 @@ macro_rules! declare_pages {
                 }
             }
 
+            fn panel_changes(&self, panel: Panel) -> Subscription<Message> {
+                match panel {
+                    $(Panel::$variant => Pane::changes(&self.pages.$module).map(Message::$variant),)*
+                }
+            }
+
             #[must_use]
-            pub(crate) fn panel_status(&self, panel: Panel) -> Option<String> {
+            fn panel_status(&self, panel: Panel) -> Option<String> {
                 let c = self.ctx();
                 match panel {
                     $(Panel::$variant => Pane::sidebar_status(&self.pages.$module, c),)*
@@ -122,6 +137,7 @@ pub struct Notice {
     pub error: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent facts about the window and the services behind it
 pub struct App {
     pub theme: ThemeState,
     lang: Lang,
@@ -136,12 +152,16 @@ pub struct App {
     netbird: bool,
     width: f32,
     focused: bool,
+    closing: bool,
     config_generation: Generation,
 }
 
 pub const COMPACT_BELOW: f32 = 940.0;
 
-const CLOCK: Duration = Duration::from_secs(2);
+const CONFIG_RETRY: Duration = Duration::from_secs(10);
+
+const CONFIG: Source =
+    Source { bus: Bus::Session, services: &[glide_app::config::BUS_NAME], filters: &["member='Changed',arg0='shell'"] };
 
 fn appearance_status(config: &ConfigStore, c: &Ctx) -> String {
     let key = if config.appearance_scheduled() {
@@ -192,6 +212,7 @@ impl App {
             netbird: false,
             width: 1000.0,
             focused: true,
+            closing: false,
             config_generation: Generation::default(),
         }
     }
@@ -264,8 +285,8 @@ impl App {
     }
 
     #[must_use]
-    pub const fn is_recording(&self) -> bool {
-        matches!(self.active_panel, Panel::Shortcuts) && self.pages.shortcuts.is_recording()
+    pub fn is_recording(&self) -> bool {
+        self.shown_panels().contains(&Panel::Shortcuts) && self.pages.shortcuts.is_recording()
     }
 
     #[must_use]
@@ -295,14 +316,19 @@ impl App {
     #[must_use]
     pub(crate) fn category_status(&self, category: Category) -> Option<String> {
         let c = self.ctx();
+        let shown = self.shown_panels();
         self.category_panels(category)
             .into_iter()
-            .find_map(|panel| self.panel_status(panel).or_else(|| self.pages.home.status_of(panel, c)))
+            .find_map(|panel| {
+                let own = shown.contains(&panel).then(|| self.panel_status(panel)).flatten();
+                own.or_else(|| self.pages.home.status_of(panel, c))
+            })
             .or_else(|| match category {
                 Category::Appearance => Some(appearance_status(&self.config, &c)),
                 Category::Region => Some(language_status(self.config.language()).to_string()),
                 _ => None,
             })
+            .filter(|status| !status.is_empty())
     }
 
     fn search_target(&self, category: Category) -> Panel {
@@ -397,28 +423,33 @@ impl App {
         if self.config.is_dirty() {
             self.apply_edited_look();
         }
-        match self.config.save_dirty() {
-            Ok(false) => task,
-            Ok(true) => {
-                self.config_generation.bump();
-                Task::batch([task, Task::perform(blocking(ipc::reload), Message::Reloaded)])
-            }
+        match self.config.begin_save() {
+            Ok(None) => task,
+            Ok(Some(save)) => Task::batch([task, Task::perform(blocking(move || save.run()), Message::Saved)]),
             Err(err) => {
-                self.notice = Some(Notice { text: format!("{}: {err}", K::SaveFailed.text(self.lang)), error: true });
-                self.config.discard_unsaved();
-                self.apply_edited_look();
+                self.save_failed(&err);
                 task
             }
         }
     }
 
+    const fn is_saving(&self) -> bool {
+        self.config.is_saving() || self.pages.passwords.is_saving()
+    }
+
+    fn save_failed(&mut self, err: &str) {
+        self.notice = Some(Notice { text: format!("{}: {err}", K::SaveFailed.text(self.lang)), error: true });
+        self.apply_edited_look();
+    }
+
+    #[allow(clippy::too_many_lines)] // One arm per message keeps the window's state machine in one place
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Home(home::Msg::Undo(change)) => match self.config.undo_history(&change) {
                 Ok(true) => {
                     self.config_generation.bump();
                     self.apply_edited_look();
-                    Task::perform(blocking(ipc::reload), Message::Reloaded)
+                    Task::perform(blocking(ipc::ping), Message::Reloaded)
                 }
                 Ok(false) => Task::none(),
                 Err(err) => {
@@ -457,6 +488,16 @@ impl App {
             }
             Message::SelectNext => self.step(true),
             Message::SelectPrevious => self.step(false),
+            Message::Saved(outcome) => match self.config.finish_save(outcome) {
+                Ok(()) => {
+                    self.config_generation.bump();
+                    self.commit(Task::perform(blocking(ipc::ping), Message::Reloaded))
+                }
+                Err(err) => {
+                    self.save_failed(&err);
+                    Task::none()
+                }
+            },
             Message::Reloaded(result) => match result {
                 Some(Ok(())) => {
                     self.online = true;
@@ -515,10 +556,17 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let shown = self.shown_panels();
         let mut subscriptions =
-            vec![Subscription::run(ipc::events).map(Message::Ipc), iced::time::every(CLOCK).map(|_| Message::Clock)];
+            vec![Subscription::run(ipc::events).map(Message::Ipc), bus::changes(CONFIG).map(|_| Message::Clock)];
         subscriptions.extend(shown.iter().map(|panel| self.panel_subscription(*panel)));
-        if shown.iter().any(|panel| panel.polls()) {
-            subscriptions.push(iced::time::every(Duration::from_secs(4)).map(|_| Message::Tick));
+        if self.focused {
+            subscriptions.extend(shown.iter().map(|panel| self.panel_changes(*panel)));
+            subscriptions.extend(home::follow_others(&shown).map(|part| part.map(Message::Home)));
+            if let Some(interval) = shown.iter().filter_map(|panel| panel.polls()).min() {
+                subscriptions.push(iced::time::every(interval).map(|_| Message::Tick));
+            }
+            if self.config.error().is_some() {
+                subscriptions.push(iced::time::every(CONFIG_RETRY).map(|_| Message::Clock));
+            }
         }
         Subscription::batch(subscriptions)
     }
@@ -613,8 +661,12 @@ impl glide_sdk::App for App {
     type Message = Message;
 
     fn close_requested(&mut self, shell: &mut glide_sdk::Shell<Message>) -> Task<Message> {
-        if self.pages.displays.abandon(&mut self.config) && self.config.save_dirty() == Ok(true) {
-            let _ = ipc::reload();
+        for panel in self.shown_panels() {
+            self.leave_page(panel);
+        }
+        let save = self.commit(Task::none());
+        if self.is_saving() && !std::mem::replace(&mut self.closing, true) {
+            return save;
         }
         shell.exit();
         Task::none()
@@ -630,8 +682,12 @@ impl glide_sdk::App for App {
     }
 
     fn window_changed(&mut self, shell: &mut glide_sdk::Shell<Message>) -> Task<Message> {
+        let resumed = shell.window().focused && !self.focused;
         self.follow_window(*shell.window());
-        Task::none()
+        if !resumed {
+            return Task::none();
+        }
+        Task::batch(self.shown_panels().into_iter().map(|panel| self.resume_page(panel)).collect::<Vec<_>>())
     }
 
     fn key(
@@ -655,8 +711,12 @@ impl glide_sdk::App for App {
         Self::title(self)
     }
 
-    fn update(&mut self, message: Message, _: &mut glide_sdk::Shell<Message>) -> Task<Message> {
-        Self::update(self, message)
+    fn update(&mut self, message: Message, shell: &mut glide_sdk::Shell<Message>) -> Task<Message> {
+        let task = Self::update(self, message);
+        if self.closing && !self.is_saving() {
+            shell.exit();
+        }
+        task
     }
 
     fn view<'a>(&'a self, _: &'a glide_sdk::Shell<Message>) -> Element<'a, Message> {

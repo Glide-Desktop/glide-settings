@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
+use super::bus::{self, Bus, Source};
 use super::run;
 
 #[allow(clippy::struct_excessive_bools)] // Mirrors BlueZ's independent device properties
@@ -166,8 +167,11 @@ fn act(args: &[&str]) -> Result<String, String> {
     run::status_within("bluetoothctl", args, ACTION_DEADLINE)
 }
 
+pub(crate) const CHANGES: Source =
+    Source { bus: Bus::System, services: &["org.bluez"], filters: &["path='/'", "path_namespace='/org/bluez'"] };
+
 fn managed_objects() -> zbus::Result<Objects> {
-    let bus = glide_bus::Connection::system()?;
+    let bus = bus::system()?;
     let manager = glide_bus::Proxy::new(&bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")?;
     manager.call("GetManagedObjects", &())
 }

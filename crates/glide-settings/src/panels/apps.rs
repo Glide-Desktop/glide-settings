@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::text;
@@ -70,6 +71,7 @@ pub struct Catalog {
     pub descriptions: HashMap<&'static str, String>,
     pub icons: HashMap<String, PathBuf>,
     pub terminals: Vec<String>,
+    pub handlers: HashMap<&'static [&'static str], Vec<Arc<DesktopApp>>>,
 }
 
 impl Catalog {
@@ -97,8 +99,8 @@ impl Catalog {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, Lang, Box<Catalog>),
-    SetDefault(Role, DesktopApp),
-    SetType(&'static str, DesktopApp),
+    SetDefault(Role, Arc<DesktopApp>),
+    SetType(&'static str, Arc<DesktopApp>),
     Terminal(TerminalChoice),
     Done(Option<Result<String, String>>),
     Filter(Option<Kind>),
@@ -157,7 +159,16 @@ fn load(lang: Lang, theme: Option<&str>) -> Catalog {
     let apps = apps::installed(lang.key());
     let icons = apps::icon_paths(apps.iter().map(|app| app.icon.as_str()), theme);
     let terminals = glide_config::terminal::installed().into_iter().map(str::to_string).collect();
-    Catalog { lists: apps::load_mimeapps(), descriptions: apps::mime_descriptions(lang.key()), icons, apps, terminals }
+    let types = FILE_TYPES.iter().map(|file| std::slice::from_ref(&file.mime));
+    let handlers = Role::ALL.iter().map(|role| role.mime_types()).chain(types);
+    Catalog {
+        lists: apps::load_mimeapps(),
+        descriptions: apps::mime_descriptions(lang.key()),
+        handlers: handlers.map(|mimes| (mimes, apps::mime_options(&apps, mimes, None))).collect(),
+        icons,
+        apps,
+        terminals,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,10 +372,15 @@ impl Page {
     }
 
     fn app_dropdown<'a>(
-        &'a self, c: &Ctx, mimes: &[&str], current: Option<&str>, on_select: impl Fn(DesktopApp) -> Msg + 'a,
+        &'a self, c: &Ctx, mimes: &'static [&'static str], current: Option<&str>,
+        on_select: impl Fn(Arc<DesktopApp>) -> Msg + 'a,
     ) -> Element<'a, Msg> {
         let t = c.theme;
-        let options = apps::mime_options(&self.catalog.apps, mimes, current);
+        let options = apps::with_current(
+            self.catalog.handlers.get(mimes).cloned().unwrap_or_default(),
+            &self.catalog.apps,
+            current,
+        );
         if options.is_empty() {
             return text(c.t(T::NoHandlers), TextStyle::CALL).color(t.fg_3()).into();
         }
@@ -375,8 +391,9 @@ impl Page {
     fn prefix_for(&self, t: &ThemeState, current: Option<&String>, fallback: Icon) -> Element<'_, Msg> {
         match current {
             Some(id) => {
-                let name = apps::resolve(&self.catalog.apps, id).name;
-                app_icon(t, self.catalog.icon_of(id), &name, 28.0)
+                let app = self.catalog.apps.iter().find(|app| app.id == *id);
+                let name = app.map_or_else(|| id.trim_end_matches(".desktop"), |app| &app.name);
+                app_icon(t, self.catalog.icon_of(id), name, 28.0)
             }
             None => widgets::tile(fallback, t.fill_3(), 28.0),
         }
@@ -472,7 +489,9 @@ impl Page {
                 Row::new(t, self.catalog.describe(file))
                     .subtitle(file.extension)
                     .prefix(self.prefix_for(&t, current.as_ref(), Icon::Apps))
-                    .suffix(self.app_dropdown(c, &[mime], current.as_deref(), move |app| Msg::SetType(mime, app)))
+                    .suffix(self.app_dropdown(c, std::slice::from_ref(&file.mime), current.as_deref(), move |app| {
+                        Msg::SetType(mime, app)
+                    }))
                     .build(),
             );
         }

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use glide_bus::{Connection, Proxy};
 use zbus::{OwnedObjectPath, Variant};
 
+use super::bus::{self, Bus, Source};
 use super::run;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +89,7 @@ pub struct NetworkState {
     pub internet: bool,
     pub on_battery: bool,
     pub connectivity_check: Option<bool>,
+    pub known: Vec<KnownNetwork>,
 }
 
 impl NetworkState {
@@ -577,6 +579,16 @@ pub fn parse_devices(text: &str) -> (Option<String>, Vec<Wired>) {
     (wifi, wired)
 }
 
+pub(crate) const CHANGES: Source = Source {
+    bus: Bus::System,
+    services: &[NM],
+    filters: &[
+        "path='/org/freedesktop/NetworkManager'",
+        "path='/org/freedesktop/NetworkManager/Settings'",
+        "interface='org.freedesktop.NetworkManager.Device',member='StateChanged'",
+    ],
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rescan {
     No,
@@ -589,9 +601,6 @@ pub fn read(rescan: Rescan) -> NetworkState {
         return NetworkState::default();
     };
     let wifi_enabled = radios.wifi;
-    if wifi_enabled && rescan == Rescan::Request {
-        drop(run::status("nmcli", &["device", "wifi", "rescan"]));
-    }
     let (wifi_device, wired) = run::output("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
         .map(|text| parse_devices(&text))
         .unwrap_or_default();
@@ -602,28 +611,11 @@ pub fn read(rescan: Rescan) -> NetworkState {
         .into_iter()
         .partition(|network| hotspot.is_some_and(|profile| profile.uuid == network.uuid));
     let hotspot_ssid = hotspot.into_iter().next().map(|network| network.ssid);
-    let sharing = profiles.iter().any(|profile| profile.name == HOTSPOT_NAME && profile.active);
-    let networks = if wifi_enabled {
-        run::output(
-            "nmcli",
-            &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ,CHAN,RATE", "device", "wifi", "list", "--rescan", "no"],
-        )
-        .map(|text| parse_networks(&text, &known))
-    } else {
-        None
-    };
-    let wifi_list_read = networks.is_some();
-    NetworkState {
+    let state = NetworkState {
         available: true,
         wifi_enabled,
         wifi_hardware: radios.wifi_hardware,
         wifi_device,
-        wifi_list_read,
-        networks: networks
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|point| !sharing || Some(&point.ssid) != hotspot_ssid.as_ref())
-            .collect(),
         wired,
         profiles,
         hotspot_ssid,
@@ -631,13 +623,42 @@ pub fn read(rescan: Rescan) -> NetworkState {
         rfkill: !rfkill.is_empty(),
         internet: run::output("nmcli", &["-t", "-f", "CONNECTIVITY", "general"])
             .is_some_and(|text| text.trim() == "full"),
-        on_battery: crate::services::power::on_battery(),
         connectivity_check: connectivity_check(),
+        known,
+        ..NetworkState::default()
+    };
+    read_list(state, rescan)
+}
+
+#[must_use]
+pub(crate) fn read_list(state: NetworkState, rescan: Rescan) -> NetworkState {
+    let networks = if state.wifi_enabled {
+        if rescan == Rescan::Request {
+            drop(run::status("nmcli", &["device", "wifi", "rescan"]));
+        }
+        run::output(
+            "nmcli",
+            &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ,CHAN,RATE", "device", "wifi", "list", "--rescan", "no"],
+        )
+        .map(|text| parse_networks(&text, &state.known))
+    } else {
+        None
+    };
+    let sharing = state.hotspot().is_some();
+    NetworkState {
+        wifi_list_read: networks.is_some(),
+        networks: networks
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|point| !sharing || Some(&point.ssid) != state.hotspot_ssid.as_ref())
+            .collect(),
+        on_battery: crate::services::power::on_battery(),
+        ..state
     }
 }
 
 fn connectivity_check() -> Option<bool> {
-    let bus = Connection::system().ok()?;
+    let bus = bus::system().ok()?;
     let nm = Proxy::new(&bus, NM, NM_PATH, NM).ok()?;
     if !nm.get_property::<bool>("ConnectivityCheckAvailable").ok()? {
         return None;

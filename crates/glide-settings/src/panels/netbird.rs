@@ -620,7 +620,7 @@ impl Pane for Page {
 
     const KEYWORDS: &'static [&'static str] =
         &["netbird", "mesh", "wireguard", "peers", "exit node", "vpn", "вузли", "мережа", "тунель"];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(4));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         self.installed = nb::installed();
@@ -636,7 +636,18 @@ impl Pane for Page {
     }
 
     fn tick(&mut self, _c: Ctx) -> Task<Msg> {
-        if self.busy.is_some() || self.bundling.is_some() { Task::none() } else { self.refresh(false) }
+        if self.busy.is_some() || self.bundling.is_some() {
+            return Task::none();
+        }
+        if !self.loaded {
+            return self.refresh(true);
+        }
+        let previous = self.snapshot.clone();
+        self.read(true, move || service::follow(previous))
+    }
+
+    fn resume(&mut self, _c: Ctx) -> Task<Msg> {
+        self.refresh(true)
     }
 
     fn sidebar_status(&self, c: Ctx) -> Option<String> {
@@ -646,18 +657,22 @@ impl Pane for Page {
 
 impl Page {
     fn refresh(&mut self, full: bool) -> Task<Msg> {
+        self.read(full, move || service::snapshot(full))
+    }
+
+    fn read(&mut self, full: bool, job: impl FnOnce() -> Snapshot + Send + 'static) -> Task<Msg> {
         if self.loading || !self.installed {
             return Task::none();
         }
         self.loading = true;
         let generation = self.generation.current();
-        Task::perform(blocking(move || service::snapshot(full)), move |snapshot| {
+        Task::perform(blocking(job), move |snapshot| {
             Msg::Loaded(generation, full, Box::new(snapshot.unwrap_or_default()))
         })
     }
 
     fn take_snapshot(&mut self, full: bool, mut snapshot: Snapshot) {
-        let same_daemon = snapshot.status.state != nb::State::Unavailable;
+        let same_daemon = [&snapshot, &self.snapshot].iter().all(|found| found.status.state != nb::State::Unavailable);
         if !full && same_daemon {
             snapshot.compatible = self.snapshot.compatible;
             if snapshot.status.state.is_connected() {
@@ -741,7 +756,7 @@ impl Page {
         }
         self.generation.bump();
         self.loading = false;
-        self.refresh(false)
+        self.refresh(true)
     }
 
     #[allow(clippy::too_many_lines)] // One arm per message keeps the panel's state machine in one place
@@ -1000,6 +1015,9 @@ mod tests {
         assert_eq!(page.snapshot.forwarding.len(), 1);
         page.take_snapshot(false, Snapshot { status: nb::Status::unavailable(), ..Snapshot::default() });
         assert!(page.snapshot.forwarding.is_empty(), "a stopped daemon forgets what it reported");
+        let back = nb::Status { state: nb::State::Connected, ..nb::Status::default() };
+        page.take_snapshot(false, Snapshot { status: back, compatible: true, ..Snapshot::default() });
+        assert!(page.snapshot.compatible, "a daemon that came back is not called outdated");
     }
 
     #[test]

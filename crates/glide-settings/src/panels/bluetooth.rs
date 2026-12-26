@@ -1,12 +1,13 @@
 use glide_sdk::widget::{self as sdk, Fact};
 use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Fill, Task};
+use iced::{Alignment, Element, Fill, Subscription, Task};
 
 use super::common::error_banner;
 use super::{Ctx, Pane};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
 use crate::services::bluetooth::{self, BluetoothState, BtDevice, DeviceKind};
+use crate::services::bus::{self, Follow};
 use crate::services::config::ConfigStore;
 use crate::services::run::{Jobs, blocking};
 use crate::theme::{self, Tone};
@@ -105,7 +106,7 @@ fn connection_action(device: &BtDevice, idle: bool) -> Option<Msg> {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, BluetoothState),
-    Refresh,
+    Followed(Follow),
     Power(bool),
     Scan,
     Connect(String),
@@ -143,7 +144,6 @@ impl Pane for Page {
 
     const KEYWORDS: &'static [&'static str] =
         &["bluetooth", "headphones", "pair", "mouse", "keyboard", "навушники", "блютуз", "спарити", "пристрої"];
-    const POLLS: bool = true;
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
         if self.loaded || self.jobs.loading {
@@ -158,15 +158,21 @@ impl Pane for Page {
             Msg::Loaded(generation, _) if !self.jobs.generation.is_current(generation) => {}
             Msg::Loaded(_, state) => {
                 self.state = state;
-                self.jobs.loading = false;
                 self.loaded = true;
                 if let Some(address) = &self.expanded
                     && self.state.device(address).is_none_or(|device| !device.paired)
                 {
                     self.expanded = None;
                 }
+                if self.jobs.loaded() {
+                    return self.refresh();
+                }
             }
-            Msg::Refresh => return self.refresh(),
+            Msg::Followed(change) => {
+                if self.jobs.follow(change) {
+                    return self.refresh();
+                }
+            }
             Msg::Power(on) => {
                 self.state.powered = on;
                 return self.run(None, move || bluetooth::set_powered(on));
@@ -321,8 +327,8 @@ impl Pane for Page {
         page.push(mine.build()).push(column![header, nearby.build()].spacing(8)).push(self.adapter(&c)).into()
     }
 
-    fn tick(&mut self, _c: Ctx) -> Task<Msg> {
-        self.refresh()
+    fn changes(&self) -> Subscription<Msg> {
+        bus::changes(bluetooth::CHANGES).map(Msg::Followed)
     }
 }
 

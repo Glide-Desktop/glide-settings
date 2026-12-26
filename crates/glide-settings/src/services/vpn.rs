@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::bus::{Bus, Source};
 use super::network::split_terse;
 use super::run;
 
@@ -283,8 +284,23 @@ pub(crate) fn find_candidates() -> Vec<Candidate> {
     found
 }
 
+pub(crate) const CHANGES: Source = Source {
+    bus: Bus::System,
+    services: &["org.freedesktop.NetworkManager"],
+    filters: &[
+        "path='/org/freedesktop/NetworkManager'",
+        "path='/org/freedesktop/NetworkManager/Settings'",
+        "path_namespace='/org/freedesktop/NetworkManager/ActiveConnection'",
+    ],
+};
+
+fn known_services(previous: &VpnState, uuids: &[&str]) -> Option<Vec<String>> {
+    previous.available.then_some(())?;
+    uuids.iter().map(|uuid| previous.find(uuid).map(|vpn| vpn.service.clone())).collect()
+}
+
 #[must_use]
-pub fn read() -> VpnState {
+pub(crate) fn read(previous: VpnState) -> VpnState {
     let Some(text) = run::output(
         "nmcli",
         &["-t", "-f", "NAME,UUID,TYPE,DEVICE,ACTIVE,STATE,AUTOCONNECT,FILENAME", "connection", "show"],
@@ -292,13 +308,14 @@ pub fn read() -> VpnState {
         return VpnState::default();
     };
     let mut connections = parse_connections(&text);
-    let plugins: Vec<&str> =
-        connections.iter().filter(|vpn| !vpn.is_wireguard()).map(|vpn| vpn.uuid.as_str()).collect();
-    let services = super::network::profile_field("vpn.service-type", &plugins);
+    let uuids: Vec<&str> = connections.iter().filter(|vpn| !vpn.is_wireguard()).map(|vpn| vpn.uuid.as_str()).collect();
+    let services =
+        known_services(&previous, &uuids).unwrap_or_else(|| super::network::profile_field("vpn.service-type", &uuids));
     for (vpn, service) in connections.iter_mut().filter(|vpn| !vpn.is_wireguard()).zip(services) {
         vpn.service = service.trim().to_string();
     }
-    VpnState { available: true, connections, plugins: read_plugins() }
+    let plugins = if previous.available { previous.plugins } else { read_plugins() };
+    VpnState { available: true, connections, plugins }
 }
 
 #[must_use]
@@ -321,7 +338,7 @@ pub(crate) fn read_details(uuid: &str, device: &str) -> VpnDetails {
     details
 }
 
-fn transfer(device: &str) -> Option<(u64, u64)> {
+pub(crate) fn transfer(device: &str) -> Option<(u64, u64)> {
     if device.is_empty() || device.contains('/') || device.starts_with('.') {
         return None;
     }
@@ -343,7 +360,12 @@ const CONNECT_WAIT: &str = "40";
 const CONNECT_DEADLINE: Duration = Duration::from_secs(50);
 
 pub fn connect(uuid: &str) -> Result<String, String> {
-    run::status_within("nmcli", &["--wait", CONNECT_WAIT, "connection", "up", "uuid", uuid], CONNECT_DEADLINE)
+    run::status_in_locale(
+        "C.UTF-8",
+        "nmcli",
+        &["--wait", CONNECT_WAIT, "connection", "up", "uuid", uuid],
+        CONNECT_DEADLINE,
+    )
 }
 
 #[must_use]
@@ -407,15 +429,15 @@ fn single_line(value: &str) -> &str {
     value.split(['\n', '\r']).next().unwrap_or_default()
 }
 
-struct SecretFile(PathBuf);
+pub(crate) struct SecretFile(pub(crate) PathBuf);
 
 impl SecretFile {
-    fn create(dir: &Path, text: &str) -> Result<Self, String> {
+    pub(crate) fn create(dir: &Path, contents: &[u8]) -> Result<Self, String> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let stamp =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
-        let path = dir.join(format!("glide-vpn-{}-{stamp}", std::process::id()));
+        let path = dir.join(format!("glide-settings-{}-{stamp}", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -423,9 +445,7 @@ impl SecretFile {
             .open(&path)
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let guard = Self(path);
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.flush())
-            .map_err(|err| format!("{}: {err}", guard.0.display()))?;
+        file.write_all(contents).and_then(|()| file.flush()).map_err(|err| format!("{}: {err}", guard.0.display()))?;
         Ok(guard)
     }
 }
@@ -440,9 +460,10 @@ pub(crate) fn connect_with_secrets(
     uuid: &str, service: &str, password: &Secret, otp: &Secret,
 ) -> Result<String, String> {
     let dir = glide_config::runtime_dir().ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
-    let file = SecretFile::create(&dir, &passwd_file_text(service, password, otp))?;
+    let file = SecretFile::create(&dir, passwd_file_text(service, password, otp).as_bytes())?;
     let path = file.0.to_string_lossy().into_owned();
-    let result = run::status_within(
+    let result = run::status_in_locale(
+        "C.UTF-8",
         "nmcli",
         &["--wait", CONNECT_WAIT, "connection", "up", "uuid", uuid, "passwd-file", &path],
         CONNECT_DEADLINE,
@@ -548,7 +569,8 @@ mod tests {
     #[test]
     fn the_secret_file_is_private_and_removed_on_drop() {
         use std::os::unix::fs::PermissionsExt;
-        let file = SecretFile::create(&std::env::temp_dir(), "vpn.secrets.password:x\n").expect("temp dir is writable");
+        let file =
+            SecretFile::create(&std::env::temp_dir(), b"vpn.secrets.password:x\n").expect("temp dir is writable");
         let path = file.0.clone();
         let meta = std::fs::metadata(&path).expect("file exists while held");
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);

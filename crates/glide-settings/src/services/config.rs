@@ -236,6 +236,60 @@ pub fn multiplier_from_speed(speed: f64) -> f64 {
     round_to(1.0 / speed.clamp(SPEED_MIN, SPEED_MAX), 0.01)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Monitor {
+    name: String,
+    make: String,
+    model: String,
+}
+
+impl From<String> for Monitor {
+    fn from(name: String) -> Self {
+        Self { name, make: String::new(), model: String::new() }
+    }
+}
+
+impl From<&str> for Monitor {
+    fn from(name: &str) -> Self {
+        Self::from(name.to_string())
+    }
+}
+
+impl From<&glide_ipc::OutputInfo> for Monitor {
+    fn from(output: &glide_ipc::OutputInfo) -> Self {
+        Self { name: output.name.clone(), make: output.make.clone(), model: output.model.clone() }
+    }
+}
+
+impl Monitor {
+    fn score(&self, table: &Table) -> Option<u8> {
+        let given = |key: &str| table.get(key).and_then(Item::as_str).map(str::trim).filter(|text| !text.is_empty());
+        let named = given("name") == Some(self.name.as_str());
+        let (make, model) = (given("make"), given("model"));
+        if (make.is_none() && model.is_none() && given("serial").is_none())
+            || (self.make.is_empty() && self.model.is_empty())
+        {
+            return named.then_some(1);
+        }
+        let same =
+            make.is_none_or(|make| make == self.make.trim()) && model.is_none_or(|model| model == self.model.trim());
+        same.then_some(if named { 3 } else { 2 })
+    }
+
+    fn owns(&self, table: &Table) -> bool {
+        table.get("name").and_then(Item::as_str) == Some(self.name.as_str())
+    }
+
+    fn own_in(&self, tables: &ArrayOfTables) -> Option<usize> {
+        self.find_in(tables).filter(|index| tables.get(*index).is_some_and(|table| self.owns(table)))
+    }
+
+    fn find_in(&self, tables: &ArrayOfTables) -> Option<usize> {
+        let scores = tables.iter().enumerate().filter_map(|(index, table)| Some((self.score(table)?, index)));
+        scores.max_by_key(|(score, index)| (*score, std::cmp::Reverse(*index))).map(|(_, index)| index)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFault {
     Io,
@@ -249,6 +303,48 @@ enum HistoryValue {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct Save {
+    backend: Backend,
+    base: Values,
+    values: Values,
+    history_values: [HistoryValue; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct Saved {
+    result: Result<(), String>,
+    fresh: Option<DocumentMut>,
+    values: Values,
+    history_values: [HistoryValue; 2],
+}
+
+impl Save {
+    fn write(&self) -> Result<(), String> {
+        let set: Values = self
+            .values
+            .iter()
+            .filter(|(key, value)| self.base.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let reset: Vec<String> = self.base.keys().filter(|key| !self.values.contains_key(*key)).cloned().collect();
+        if set.is_empty() && reset.is_empty() {
+            return Ok(());
+        }
+        let fresh = values_of(&ConfigStore::fresh(&self.backend)?);
+        if set.keys().chain(&reset).any(|key| fresh.get(key) != self.base.get(key)) {
+            return Err("settings changed since they were read".to_string());
+        }
+        self.backend.write(&set, &reset)
+    }
+
+    pub(crate) fn run(self) -> Saved {
+        let result = self.write();
+        let fresh = if result.is_err() { ConfigStore::fresh(&self.backend).ok() } else { None };
+        Saved { result, fresh, values: self.values, history_values: self.history_values }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ConfigStore {
     backend: Option<Backend>,
     doc: DocumentMut,
@@ -257,6 +353,7 @@ pub struct ConfigStore {
     history: super::history::History,
     error: Option<(ConfigFault, String)>,
     dirty: bool,
+    saving: bool,
     system_language: Lang,
 }
 
@@ -270,6 +367,7 @@ impl Default for ConfigStore {
             history: super::history::History::default(),
             error: None,
             dirty: false,
+            saving: false,
             system_language: Lang::from_env(),
         }
     }
@@ -327,14 +425,6 @@ impl ConfigStore {
         self.history = history;
     }
 
-    pub fn discard_unsaved(&mut self) {
-        if let Some(backend) = self.backend.clone()
-            && let Ok(doc) = Self::fresh(&backend)
-        {
-            self.reload(doc);
-        }
-    }
-
     pub fn refresh_if_changed(&mut self) -> bool {
         if self.dirty {
             return false;
@@ -353,7 +443,7 @@ impl ConfigStore {
         let Ok(doc) = fresh else {
             return false;
         };
-        if self.dirty || (self.error.is_none() && values_of(&doc) == self.saved) {
+        if self.dirty || self.saving || (self.error.is_none() && values_of(&doc) == self.saved) {
             return false;
         }
         self.reload(doc);
@@ -380,6 +470,11 @@ impl ConfigStore {
         self.error.is_none()
     }
 
+    #[must_use]
+    pub(crate) const fn is_saving(&self) -> bool {
+        self.saving
+    }
+
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
     }
@@ -398,34 +493,64 @@ impl ConfigStore {
         Ok(true)
     }
 
+    pub(crate) fn begin_save(&mut self) -> Result<Option<Save>, String> {
+        if !self.dirty || self.saving {
+            return Ok(None);
+        }
+        let save = self.pending_save()?;
+        self.dirty = false;
+        self.saving = save.is_some();
+        Ok(save)
+    }
+
+    pub(crate) fn finish_save(&mut self, outcome: Option<Saved>) -> Result<(), String> {
+        self.saving = false;
+        let Some(outcome) = outcome else {
+            self.dirty = true;
+            return Err("cancelled".to_string());
+        };
+        match outcome.result {
+            Ok(()) => {
+                self.accept(outcome.values, outcome.history_values);
+                Ok(())
+            }
+            Err(err) => {
+                self.dirty = true;
+                if let Some(doc) = outcome.fresh {
+                    self.reload(doc);
+                }
+                Err(err)
+            }
+        }
+    }
+
     #[must_use]
     pub fn to_text(&self) -> String {
         self.doc.to_string()
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
+    fn pending_save(&self) -> Result<Option<Save>, String> {
         if let Some(message) = self.error() {
             return Err(message.to_string());
         }
-        let Some(backend) = self.backend.clone() else {
-            return Ok(());
-        };
-        let current = values_of(&self.doc);
-        let set: Values = current
-            .iter()
-            .filter(|(key, value)| self.saved.get(*key) != Some(*value))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let reset: Vec<String> = self.saved.keys().filter(|key| !current.contains_key(*key)).cloned().collect();
-        if !set.is_empty() || !reset.is_empty() {
-            let fresh = values_of(&Self::fresh(&backend)?);
-            if set.keys().chain(&reset).any(|key| fresh.get(key) != self.saved.get(key)) {
-                return Err("settings changed since they were read".to_string());
-            }
-            backend.write(&set, &reset)?;
+        Ok(self.backend.clone().map(|backend| Save {
+            backend,
+            base: self.saved.clone(),
+            values: values_of(&self.doc),
+            history_values: self.history_values(),
+        }))
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        if let Some(save) = self.pending_save()? {
+            save.write()?;
+            self.accept(save.values, save.history_values);
         }
-        self.saved = current;
-        let values = self.history_values();
+        Ok(())
+    }
+
+    fn accept(&mut self, saved: Values, values: [HistoryValue; 2]) {
+        self.saved = saved;
         for (index, setting) in
             [super::history::Setting::Accent, super::history::Setting::DockAutohide].into_iter().enumerate()
         {
@@ -438,7 +563,6 @@ impl ConfigStore {
             }
         }
         self.saved_history_values = values;
-        Ok(())
     }
 
     fn history_values(&self) -> [HistoryValue; 2] {
@@ -463,7 +587,7 @@ impl ConfigStore {
     pub fn undo_history(&mut self, change: &super::history::Change) -> Result<bool, String> {
         use super::history::Undo;
 
-        if self.dirty {
+        if self.dirty || self.saving {
             return Err("unsaved settings".to_string());
         }
         if let Some(error) = self.error() {
@@ -716,16 +840,17 @@ impl ConfigStore {
     }
 
     #[must_use]
-    pub fn output_wallpaper(&self, name: &str) -> Option<PathBuf> {
-        let path = self.output_table(name)?.get("wallpaper")?.as_str()?;
+    pub fn output_wallpaper(&self, monitor: impl Into<Monitor>) -> Option<PathBuf> {
+        let path = self.output_table(&monitor.into())?.get("wallpaper")?.as_str()?;
         (!path.is_empty()).then(|| PathBuf::from(path))
     }
 
-    pub fn set_output_wallpaper(&mut self, name: &str, path: Option<&Path>) {
-        if self.error.is_some() || self.output_wallpaper(name).as_deref() == path {
+    pub fn set_output_wallpaper(&mut self, monitor: impl Into<Monitor>, path: Option<&Path>) {
+        let monitor = monitor.into();
+        if self.error.is_some() || self.output_wallpaper(monitor.clone()).as_deref() == path {
             return;
         }
-        let table = self.output_table_mut(name);
+        let table = self.output_table_mut(&monitor);
         if let Some(path) = path {
             table.insert("wallpaper", value(path.to_string_lossy().as_ref()));
         } else {
@@ -840,58 +965,61 @@ impl ConfigStore {
     }
 
     #[must_use]
-    pub fn output_scale(&self, name: &str) -> Option<f64> {
-        float(self.output_table(name)?.get("scale")?)
+    pub fn output_scale(&self, monitor: impl Into<Monitor>) -> Option<f64> {
+        float(self.output_table(&monitor.into())?.get("scale")?)
     }
 
-    pub fn set_output_scale(&mut self, name: &str, scale: f64) {
-        if self.error.is_some() || self.output_scale(name) == Some(scale) {
+    pub fn set_output_scale(&mut self, monitor: impl Into<Monitor>, scale: f64) {
+        let monitor = monitor.into();
+        if self.error.is_some() || self.output_scale(monitor.clone()) == Some(scale) {
             return;
         }
-        self.output_table_mut(name).insert("scale", value(scale));
+        self.output_table_mut(&monitor).insert("scale", value(scale));
         self.dirty = true;
     }
 
-    fn output_table(&self, name: &str) -> Option<&Table> {
-        self.outputs()?.iter().find(|table| table.get("name").and_then(Item::as_str) == Some(name))
+    fn output_table(&self, monitor: &Monitor) -> Option<&Table> {
+        let tables = self.outputs()?;
+        tables.get(monitor.find_in(tables)?)
     }
 
     #[must_use]
-    pub fn output_mode(&self, name: &str) -> Option<String> {
-        self.output_table(name)?.get("mode").and_then(Item::as_str).map(str::to_string)
+    pub fn output_mode(&self, monitor: impl Into<Monitor>) -> Option<String> {
+        self.output_table(&monitor.into())?.get("mode").and_then(Item::as_str).map(str::to_string)
     }
 
     #[must_use]
-    pub fn output_position(&self, name: &str) -> Option<(i64, i64)> {
-        let array = self.output_table(name)?.get("position")?.as_array()?;
+    pub fn output_position(&self, monitor: impl Into<Monitor>) -> Option<(i64, i64)> {
+        let array = self.output_table(&monitor.into())?.get("position")?.as_array()?;
         Some((array.get(0)?.as_integer()?, array.get(1)?.as_integer()?))
     }
 
-    fn output_table_mut(&mut self, name: &str) -> &mut Table {
+    fn output_table_mut(&mut self, monitor: &Monitor) -> &mut Table {
         let root = self.doc.as_table_mut();
         let item = root.entry("output").or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
         if item.as_array_of_tables().is_none() {
             *item = Item::ArrayOfTables(ArrayOfTables::new());
         }
         let array = item.as_array_of_tables_mut().expect("the item was just made an array of tables");
-        let index = array.iter().position(|table| table.get("name").and_then(Item::as_str) == Some(name));
-        let index = index.unwrap_or_else(|| {
-            let mut table = Table::new();
-            table.insert("name", value(name));
+        let index = monitor.own_in(array).unwrap_or_else(|| {
+            let mut table = monitor.find_in(array).and_then(|index| array.get(index)).cloned().unwrap_or_default();
+            table.insert("name", value(monitor.name.as_str()));
             array.push(table);
             array.len() - 1
         });
         array.get_mut(index).expect("the index points inside the array")
     }
 
-    pub(crate) fn tag_output(&mut self, name: &str, make: &str, model: &str) {
+    pub(crate) fn tag_output(&mut self, monitor: impl Into<Monitor>) {
+        let monitor = monitor.into();
         let known = |text: &str| !text.trim().is_empty() && text.trim() != "Unknown";
-        if self.error.is_some() || self.output_table(name).is_none() || !known(make) || !known(model) {
+        if self.error.is_some() || !known(&monitor.make) || !known(&monitor.model) {
             return;
         }
-        let table = self.output_table_mut(name);
+        let Some(tables) = self.doc.get_mut("output").and_then(Item::as_array_of_tables_mut) else { return };
+        let Some(table) = monitor.find_in(tables).and_then(|index| tables.get_mut(index)) else { return };
         let mut changed = false;
-        for (key, text) in [("make", make.trim()), ("model", model.trim())] {
+        for (key, text) in [("make", monitor.make.trim()), ("model", monitor.model.trim())] {
             if table.get(key).and_then(Item::as_str) != Some(text) {
                 table.insert(key, value(text));
                 changed = true;
@@ -900,11 +1028,12 @@ impl ConfigStore {
         self.dirty |= changed;
     }
 
-    pub fn set_output_mode(&mut self, name: &str, mode: Option<&str>) {
-        if self.error.is_some() || self.output_mode(name).as_deref() == mode {
+    pub fn set_output_mode(&mut self, monitor: impl Into<Monitor>, mode: Option<&str>) {
+        let monitor = monitor.into();
+        if self.error.is_some() || self.output_mode(monitor.clone()).as_deref() == mode {
             return;
         }
-        let table = self.output_table_mut(name);
+        let table = self.output_table_mut(&monitor);
         if let Some(mode) = mode {
             table.insert("mode", value(mode));
         } else {
@@ -914,15 +1043,16 @@ impl ConfigStore {
     }
 
     #[must_use]
-    pub fn output_rotation(&self, name: &str) -> i64 {
-        self.output_table(name).and_then(|table| table.get("rotation")?.as_integer()).unwrap_or(0)
+    pub fn output_rotation(&self, monitor: impl Into<Monitor>) -> i64 {
+        self.output_table(&monitor.into()).and_then(|table| table.get("rotation")?.as_integer()).unwrap_or(0)
     }
 
-    pub fn set_output_rotation(&mut self, name: &str, degrees: i64) {
-        if self.error.is_some() || self.output_rotation(name) == degrees {
+    pub fn set_output_rotation(&mut self, monitor: impl Into<Monitor>, degrees: i64) {
+        let monitor = monitor.into();
+        if self.error.is_some() || self.output_rotation(monitor.clone()) == degrees {
             return;
         }
-        let table = self.output_table_mut(name);
+        let table = self.output_table_mut(&monitor);
         if degrees == 0 {
             table.remove("rotation");
         } else {
@@ -931,34 +1061,37 @@ impl ConfigStore {
         self.dirty = true;
     }
 
-    pub fn set_output_positions(&mut self, positions: &[(String, i64, i64)]) {
+    pub fn set_output_positions<M: Clone + Into<Monitor>>(&mut self, positions: &[(M, i64, i64)]) {
         if self.error.is_some() {
             return;
         }
-        for (name, x, y) in positions {
-            if self.output_position(name) == Some((*x, *y)) {
+        for (monitor, x, y) in positions {
+            let monitor = monitor.clone().into();
+            if self.output_position(monitor.clone()) == Some((*x, *y)) {
                 continue;
             }
             let array: toml_edit::Array = [*x, *y].into_iter().collect();
-            self.output_table_mut(name).insert("position", value(array));
+            self.output_table_mut(&monitor).insert("position", value(array));
             self.dirty = true;
         }
     }
 
     #[must_use]
-    pub(crate) fn output_snapshot(&self, name: &str) -> Option<Table> {
-        self.output_table(name).cloned()
+    pub(crate) fn output_snapshot(&self, monitor: &Monitor) -> Option<Table> {
+        self.output_table(monitor).cloned()
     }
 
-    pub(crate) fn restore_output(&mut self, name: &str, snapshot: Option<&Table>) {
-        let current = self.output_table(name).map(ToString::to_string);
+    pub(crate) fn restore_output(&mut self, monitor: &Monitor, snapshot: Option<&Table>) {
+        let current = self.output_table(monitor).map(ToString::to_string);
         if self.error.is_some() || current == snapshot.map(ToString::to_string) {
             return;
         }
-        if let Some(saved) = snapshot {
-            *self.output_table_mut(name) = saved.clone();
+        if let Some(saved) = snapshot.filter(|saved| monitor.owns(saved)) {
+            *self.output_table_mut(monitor) = saved.clone();
         } else if let Some(array) = self.doc.get_mut("output").and_then(Item::as_array_of_tables_mut) {
-            array.retain(|table| table.get("name").and_then(Item::as_str) != Some(name));
+            if let Some(index) = monitor.own_in(array) {
+                array.remove(index);
+            }
             if array.is_empty() {
                 self.doc.as_table_mut().remove("output");
             }
@@ -999,4 +1132,42 @@ impl ConfigStore {
 
 pub(crate) fn write_atomic(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     glide_config::write_atomic(target, contents, 0o644)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_made_during_a_save_wait_for_the_next_one() {
+        let backend = Backend::memory_from_toml("[topbar]\naccent = \"blue\"\n");
+        let mut config = ConfigStore::with_backend(backend.clone());
+        config.set_accent(Accent::Malachite);
+        let save = config.begin_save().expect("writable").expect("an edit to save");
+        assert!(config.is_saving() && !config.is_dirty());
+        config.set_bool("dock", "enabled", false);
+        assert!(config.begin_save().expect("writable").is_none(), "one write at a time");
+        assert!(!config.apply_fresh(ConfigStore::fresh(&backend)), "the old values do not come back");
+        config.finish_save(Some(save.run())).expect("saved");
+        assert_eq!(config.history().entries().len(), 1);
+        let next = config.begin_save().expect("writable").expect("the edit made meanwhile");
+        config.finish_save(Some(next.run())).expect("saved");
+        let stored = ConfigStore::with_backend(backend);
+        assert_eq!(stored.get_bool("dock", "enabled"), Some(false));
+        assert_ne!(stored.get_str("topbar", "accent"), Some("blue"));
+    }
+
+    #[test]
+    fn a_refused_save_returns_to_the_stored_settings() {
+        let backend = Backend::memory_from_toml("[topbar]\naccent = \"blue\"\n");
+        let mut config = ConfigStore::with_backend(backend.clone());
+        let mut other = ConfigStore::with_backend(backend);
+        other.set_accent(Accent::Amethyst);
+        other.save().expect("saved");
+        config.set_accent(Accent::Malachite);
+        let save = config.begin_save().expect("writable").expect("an edit to save");
+        assert!(config.finish_save(Some(save.run())).is_err());
+        assert!(!config.is_saving() && !config.is_dirty());
+        assert_eq!(config.get_str("topbar", "accent"), other.get_str("topbar", "accent"));
+    }
 }

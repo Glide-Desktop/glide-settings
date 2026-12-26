@@ -15,7 +15,7 @@ use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::services::apps::{self, DesktopApp};
 use crate::services::config::{ConfigStore, parse_clock};
-use crate::services::run::blocking;
+use crate::services::run::{Debounce, blocking};
 use crate::theme;
 use crate::widgets::{self, Group, Row};
 
@@ -86,6 +86,8 @@ pub enum Msg {
     Schedule(bool),
     From(String),
     To(String),
+    CommitClock,
+    SettleClock(u64),
     AllowCritical(bool),
     Sounds(bool),
     Duration(Choice),
@@ -100,6 +102,7 @@ pub struct Page {
     lang: Option<Lang>,
     from: Option<String>,
     to: Option<String>,
+    settle: Debounce,
 }
 
 #[must_use]
@@ -130,13 +133,6 @@ fn set_list(config: &mut ConfigStore, key: &str, list: &[String]) {
     }
 }
 
-fn set_clock(config: &mut ConfigStore, key: &str, value: String) -> String {
-    if parse_clock(&value).is_some() {
-        config.set_str(SECTION, key, value.trim());
-    }
-    value
-}
-
 fn load(lang: Lang, theme: Option<&str>) -> Catalog {
     let apps = apps::installed(lang.key());
     let icons = apps::icon_paths(apps.iter().map(|app| app.icon.as_str()), theme);
@@ -156,6 +152,15 @@ struct AppLine {
 }
 
 impl Page {
+    fn commit_clock(&mut self, config: &mut ConfigStore) {
+        self.settle.cancel();
+        for (draft, key) in [(&mut self.from, "from"), (&mut self.to, "to")] {
+            if let Some(value) = draft.take_if(|value| parse_clock(value).is_some()) {
+                config.set_str(SECTION, key, value.trim());
+            }
+        }
+    }
+
     fn lines(&self, config: &ConfigStore) -> Vec<AppLine> {
         let resolve = |key: &str, fallback: &str| {
             let app = self.catalog.apps.iter().find(|app| same_app(&app.id, key));
@@ -202,6 +207,10 @@ impl Pane for Page {
         })
     }
 
+    fn leave(&mut self, config: &mut ConfigStore) {
+        self.commit_clock(config);
+    }
+
     fn update(&mut self, msg: Msg, _c: Ctx, config: &mut ConfigStore) -> Task<Msg> {
         match msg {
             Msg::Loaded(lang, catalog) => {
@@ -211,8 +220,16 @@ impl Pane for Page {
             }
             Msg::Dnd(on) => config.set_bool(SECTION, "do-not-disturb", on),
             Msg::Schedule(on) => config.set_bool(SECTION, "schedule", on),
-            Msg::From(value) => self.from = Some(set_clock(config, "from", value)),
-            Msg::To(value) => self.to = Some(set_clock(config, "to", value)),
+            Msg::From(value) => {
+                self.from = Some(value);
+                return self.settle.schedule(Msg::SettleClock);
+            }
+            Msg::To(value) => {
+                self.to = Some(value);
+                return self.settle.schedule(Msg::SettleClock);
+            }
+            Msg::SettleClock(generation) if !self.settle.is_current(generation) => {}
+            Msg::CommitClock | Msg::SettleClock(_) => self.commit_clock(config),
             Msg::AllowCritical(on) => config.set_bool(SECTION, "allow-critical", on),
             Msg::Sounds(on) => config.set_bool(SECTION, "sounds", on),
             Msg::Duration(duration) => config.set_int(SECTION, "banner-seconds", duration.value),
@@ -279,9 +296,9 @@ impl Page {
         let mut times = row![].spacing(8).align_y(Alignment::Center);
         if schedule {
             times = times
-                .push(widgets::field(t, "22:00", &from, Msg::From, None, from_bad).width(76))
+                .push(widgets::field(t, "22:00", &from, Msg::From, Some(Msg::CommitClock), from_bad).width(76))
                 .push(text("—", TextStyle::BODY).color(t.fg_3()))
-                .push(widgets::field(t, "07:00", &to, Msg::To, None, to_bad).width(76));
+                .push(widgets::field(t, "07:00", &to, Msg::To, Some(Msg::CommitClock), to_bad).width(76));
         }
         let subtitle = if schedule && (from_bad || to_bad) { T::TimeInvalid } else { T::ScheduleHint };
         Group::new(t)

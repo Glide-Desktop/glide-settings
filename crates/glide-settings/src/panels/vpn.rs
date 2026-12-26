@@ -1,11 +1,13 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Fill, Task};
+use iced::{Alignment, Element, Fill, Subscription, Task};
 
 use super::{Ctx, Pane};
 use crate::i18n::Key as K;
 use crate::icons::Icon;
+use crate::services::bus::{self, Follow};
 use crate::services::config::ConfigStore;
 use crate::services::run::{Generation, Jobs, blocking};
 use crate::services::system::format_bytes;
@@ -88,6 +90,7 @@ use tr::Key as T;
 #[derive(Debug, Clone)]
 pub enum Msg {
     Loaded(u64, VpnState),
+    Followed(Follow),
     DetailsLoaded(u64, String, VpnDetails),
     Expand(String),
     Connect(String),
@@ -152,14 +155,10 @@ impl Pane for Page {
 
     const KEYWORDS: &'static [&'static str] =
         &["vpn", "wireguard", "openvpn", "tunnel", "тунель", "впн", "приватна мережа"];
-    const POLLS: bool = true;
+    const POLLS: Option<Duration> = Some(Duration::from_secs(4));
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
-        let scan = self.scan();
-        if self.loaded || self.jobs.loading {
-            return scan;
-        }
-        Task::batch([self.refresh(), scan])
+        Task::batch([self.refresh_from(VpnState::default()), self.scan()])
     }
 
     fn update(&mut self, msg: Msg, _c: Ctx, _config: &mut ConfigStore) -> Task<Msg> {
@@ -171,19 +170,37 @@ impl Pane for Page {
     }
 
     fn tick(&mut self, _c: Ctx) -> Task<Msg> {
-        Task::batch([self.refresh(), self.load_details()])
+        let transfer = vpn::transfer(self.expanded.as_ref().map_or("", |uuid| self.tunnel(uuid)));
+        if let Some(details) = &mut self.details {
+            details.transfer = transfer;
+        }
+        Task::none()
+    }
+
+    fn changes(&self) -> Subscription<Msg> {
+        bus::changes(vpn::CHANGES).map(Msg::Followed)
     }
 }
 
 impl Page {
     pub fn refresh(&mut self) -> Task<Msg> {
+        self.refresh_from(self.state.clone())
+    }
+
+    fn refresh_from(&mut self, previous: VpnState) -> Task<Msg> {
         let Some(generation) = self.jobs.start_loading() else { return Task::none() };
-        Task::perform(blocking(vpn::read), move |state| Msg::Loaded(generation, state.unwrap_or_default()))
+        Task::perform(blocking(move || vpn::read(previous)), move |state| {
+            Msg::Loaded(generation, state.unwrap_or_default())
+        })
     }
 
     fn scan(&mut self) -> Task<Msg> {
         let generation = self.scan.bump();
         Task::perform(blocking(vpn::find_candidates), move |found| Msg::Scanned(generation, found.unwrap_or_default()))
+    }
+
+    fn tunnel(&self, uuid: &str) -> &str {
+        self.state.find(uuid).filter(|vpn| vpn.active && vpn.is_wireguard()).map_or("", |vpn| &vpn.device)
     }
 
     fn load_details(&self) -> Task<Msg> {
@@ -192,7 +209,7 @@ impl Page {
         };
         let key = uuid.clone();
         let generation = self.details_generation.current();
-        let device = self.state.find(&uuid).filter(|vpn| vpn.active).map(|vpn| vpn.device.clone()).unwrap_or_default();
+        let device = self.tunnel(&uuid).to_string();
         Task::perform(blocking(move || vpn::read_details(&uuid, &device)), move |details| {
             Msg::DetailsLoaded(generation, key, details.unwrap_or_default())
         })
@@ -248,7 +265,6 @@ impl Page {
             Msg::Loaded(generation, _) if !self.jobs.generation.is_current(generation) => {}
             Msg::Loaded(_, state) => {
                 self.state = state;
-                self.jobs.loading = false;
                 self.loaded = true;
                 if let Some(uuid) = &self.expanded
                     && self.state.find(uuid).is_none()
@@ -260,6 +276,14 @@ impl Page {
                     && self.state.find(&prompt.uuid).is_none_or(|vpn| vpn.active)
                 {
                     self.secrets = None;
+                }
+                if self.jobs.loaded() {
+                    return Task::batch([self.refresh(), self.load_details()]);
+                }
+            }
+            Msg::Followed(change) => {
+                if self.jobs.follow(change) {
+                    return Task::batch([self.refresh(), self.load_details()]);
                 }
             }
             Msg::DetailsLoaded(generation, uuid, details) => {
@@ -570,7 +594,7 @@ impl Page {
                 ));
             }
         }
-        if vpn.active && !vpn.device.is_empty() {
+        if vpn.active && vpn.is_wireguard() && !vpn.device.is_empty() {
             info.push((c.t(T::Interface).to_string(), vpn.device.clone()));
         }
         let per_line = if t.compact { 1 } else { 2 };

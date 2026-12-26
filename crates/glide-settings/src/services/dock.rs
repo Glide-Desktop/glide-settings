@@ -1,5 +1,10 @@
 pub use glide_config::pins::Pin;
 
+use super::bus::{Bus, Source};
+
+pub(crate) const CHANGES: Source =
+    Source { bus: Bus::Session, services: &[glide_app::config::BUS_NAME], filters: &["member='Changed',arg0='pins'"] };
+
 pub fn load() -> Result<Option<Vec<Pin>>, String> {
     glide_config::pins::load().map_err(|err| err.to_string())
 }
