@@ -90,6 +90,8 @@ fn search_matches_labels_in_either_language_and_keywords() {
     assert!(Panel::Power.matches("кришка"));
     assert!(Panel::Sound.matches("гучн"));
     assert!(Panel::Mouse.matches("touchpad"));
+    assert!(Panel::Multitasking.matches("window group"));
+    assert!(Panel::Multitasking.matches("групи вікон"));
     assert!(!Panel::Sound.matches("wallpaper"));
     assert!(Panel::About.matches("   "));
 }
@@ -650,12 +652,20 @@ fn multitasking_panel_writes_workspace_overview_and_snapping_keys() {
     let _ = app.update(Message::Multitasking(Msg::HotCorner(true)));
     let _ = app.update(Message::Multitasking(Msg::EdgeSnapping(false)));
     let _ = app.update(Message::Multitasking(Msg::GridColumns(4)));
+    let _ = app.update(Message::Multitasking(Msg::Grouping(true)));
+    let _ = app.update(Message::Multitasking(Msg::JoinActiveGroup(false)));
     let config = app.config();
     assert_eq!(config.get_str("workspaces", "new-window"), Some("active-workspace"));
     assert_eq!(config.get_bool("overview", "label"), Some(false));
     assert_eq!(config.get_bool("overview", "hot-corner"), Some(true));
     assert_eq!(config.get_bool("windows", "edge-snapping"), Some(false));
     assert_eq!(config.get_int("windows", "grid-columns"), Some(4));
+    assert_eq!(config.get_bool("windows", "grouping"), Some(true));
+    assert_eq!(config.get_str("windows", "new-window-group"), Some("none"));
+    let _ = app.update(Message::PanelSelected(Panel::Multitasking));
+    let _ = app.view();
+    let _ = app.update(Message::Multitasking(Msg::JoinActiveGroup(true)));
+    assert_eq!(app.config().get_str("windows", "new-window-group"), Some("active"));
 }
 
 #[test]

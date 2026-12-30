@@ -3,7 +3,7 @@ use glide_sdk::widget::text;
 use iced::widget::{Column, container, row};
 use iced::{Alignment, Element, Task};
 
-use super::common::{gated, switch_row, toggle};
+use super::common::{Choice, gated, switch_row, toggle};
 use super::desktop::NewWindow;
 use super::{Ctx, Pane};
 use crate::i18n::Key as K;
@@ -25,6 +25,13 @@ mod tr {
         GridHint => "Hold Shift while dragging a window to drop it into a cell of the grid", "Утримуйте Shift під час перетягування вікна, щоб покласти його в клітинку сітки";
         GridColumns => "Columns", "Стовпців";
         GridRows => "Rows", "Рядків";
+        WindowGroups => "Window groups", "Групи вікон";
+        GroupWindows => "Group windows", "Групувати вікна";
+        GroupWindowsHint => "A group has a button in the dock: a click raises all of its windows or hides them", "Група має кнопку в доку: клік піднімає всі її вікна або ховає їх";
+        NewGroupedWindow => "New window", "Нове вікно";
+        NewGroupedWindowHint => "When a window of a group is in front", "Коли попереду вікно з групи";
+        IntoActiveGroup => "Into the active group", "В активну групу";
+        WithoutGroup => "No group", "Без групи";
         LeftHalf => "Left half", "Ліва половина";
         RightHalf => "Right half", "Права половина";
         Maximize => "Maximize", "Розгорнути";
@@ -56,6 +63,8 @@ pub enum Msg {
     EdgeSnapping(bool),
     GridColumns(u8),
     GridRows(u8),
+    Grouping(bool),
+    JoinActiveGroup(bool),
     Fixed(bool),
     FixedCount(u8),
 }
@@ -74,6 +83,9 @@ impl Pane for Page {
         "tiling",
         "grid",
         "сітка",
+        "window groups",
+        "групи вікон",
+        "групувати",
         "alt+tab",
         "switcher",
         "робоч",
@@ -92,6 +104,10 @@ impl Pane for Page {
             Msg::EdgeSnapping(on) => config.set_bool("windows", "edge-snapping", on),
             Msg::GridColumns(count) => config.set_int("windows", "grid-columns", i64::from(count)),
             Msg::GridRows(count) => config.set_int("windows", "grid-rows", i64::from(count)),
+            Msg::Grouping(on) => config.set_bool("windows", "grouping", on),
+            Msg::JoinActiveGroup(on) => {
+                config.set_str("windows", "new-window-group", if on { "active" } else { "none" });
+            }
             Msg::Fixed(true) => config.set_int("workspaces", "fixed", DEFAULT_FIXED),
             Msg::Fixed(false) => config.remove("workspaces", "fixed"),
             Msg::FixedCount(count) => config.set_int("workspaces", "fixed", i64::from(count)),
@@ -105,6 +121,7 @@ impl Pane for Page {
             .push(workspaces_group(&c, config))
             .push(snapping_group(&c, config))
             .push(grid_group(&c, config))
+            .push(groups_group(&c, config))
             .push(shortcuts_group(&c, config))
             .into()
     }
@@ -193,6 +210,32 @@ fn grid_group<'a>(c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
         .push(count(tr::Key::GridColumns, "grid-columns", 3, Msg::GridColumns))
         .push(count(tr::Key::GridRows, "grid-rows", 2, Msg::GridRows))
         .build()
+}
+
+fn groups_group<'a>(c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
+    let t = c.theme;
+    let on = config.bool_or("windows", "grouping", false);
+    let mut group = Group::new(t).title(c.t(tr::Key::WindowGroups)).push(switch_row(
+        *c,
+        c.t(tr::Key::GroupWindows),
+        c.t(tr::Key::GroupWindowsHint),
+        on,
+        Msg::Grouping,
+    ));
+    if on {
+        let options =
+            [Choice::new(1, c.t(tr::Key::IntoActiveGroup)), Choice::new(0, c.t(tr::Key::WithoutGroup))].to_vec();
+        let joins = config.get_str("windows", "new-window-group") != Some("none");
+        let selected = options[usize::from(!joins)].clone();
+        let pick = |choice: Choice| Msg::JoinActiveGroup(choice.value == 1);
+        group = group.push(
+            Row::new(t, c.t(tr::Key::NewGroupedWindow))
+                .subtitle(c.t(tr::Key::NewGroupedWindowHint))
+                .suffix(gated(*c, widgets::dropdown(t, options, Some(selected), pick, 200.0)))
+                .build(),
+        );
+    }
+    group.build()
 }
 
 fn shortcuts_group<'a>(c: &Ctx, config: &'a ConfigStore) -> Element<'a, Msg> {
