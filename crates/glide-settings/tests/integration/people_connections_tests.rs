@@ -93,6 +93,16 @@ fn the_lock_screen_page_owns_the_blank_timeout() {
 }
 
 #[test]
+fn the_lock_screen_page_turns_the_blurred_background_off_and_on() {
+    use glide_settings::panels::lock_screen::Msg;
+    let mut app = app("[general]\nblur-lock-background = true\n");
+    for on in [false, true] {
+        let _ = app.update(Message::LockScreen(Msg::Blur(on)));
+        assert_eq!(app.config().get_bool("general", "blur-lock-background"), Some(on));
+    }
+}
+
+#[test]
 fn the_idle_lock_and_sleep_timeouts_are_written_to_the_general_table() {
     use glide_settings::panels::{lock_screen, power};
     let mut app = app("[general]\nblank-after-seconds = 600\n");

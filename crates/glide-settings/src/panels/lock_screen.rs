@@ -19,6 +19,9 @@ mod tr {
         PreviewDate => "Monday, 26 October", "понеділок, 26 жовтня";
         PreviewMedia => "Now playing", "Зараз грає";
         PreviewNotes => "3 notifications · hidden", "3 сповіщення · приховано";
+        Background => "Background", "Фон";
+        Blur => "Blur the background on the lock and login screens", "Розмивати фон на екранах блокування та входу";
+        BlurHint => "When off, your wallpaper is shown sharp", "Якщо вимкнути, ваші шпалери видно чітко";
         When => "When to lock", "Коли блокувати";
         WhenHint => "Counted from the last key press, click or touch", "Відлік від останнього натискання клавіші, клацання чи дотику";
         Blank => "Turn off the screen", "Гасити екран";
@@ -56,6 +59,7 @@ use tr::Key as T;
 
 const BLANK_CHOICES: [i64; 7] = [60, 120, 300, 600, 900, 1800, 0];
 const LOCK_CHOICES: [i64; 6] = [0, 30, 60, 300, 900, -1];
+const BLUR: &str = "blur-lock-background";
 const PAM_DIRS: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,7 @@ pub enum Msg {
     Loaded(Box<System>),
     Blank(Choice),
     LockAfter(Choice),
+    Blur(bool),
     Vaults(bool),
     VaultsSaved,
     Open(Panel),
@@ -141,6 +146,17 @@ fn faillock_line(c: &Ctx, faillock: Faillock) -> String {
     c.t(T::Attempts).replace("{n}", &deny).replace("{t}", &format!("{minutes} {}", c.t(T::Minutes)))
 }
 
+// A Glide from before this setting does not know the key and would refuse it.
+fn background_group<'a>(c: &Ctx, config: &ConfigStore) -> Option<Element<'a, Msg>> {
+    let blur = config.get_bool("general", BLUR)?;
+    let row = Row::new(c.theme, c.t(T::Blur))
+        .subtitle(c.t(T::BlurHint))
+        .changed(!blur)
+        .suffix(toggle(*c, blur, Msg::Blur))
+        .build();
+    Some(Group::new(c.theme).title(c.t(T::Background)).push(row).build())
+}
+
 impl Pane for Page {
     type Msg = Msg;
 
@@ -157,6 +173,11 @@ impl Pane for Page {
         "замок",
         "гасити",
         "бездіяльність",
+        "blur",
+        "login screen",
+        "розмиття",
+        "розмивати",
+        "екран входу",
     ];
 
     fn open(&mut self, _c: Ctx, _config: &ConfigStore) -> Task<Msg> {
@@ -168,6 +189,7 @@ impl Pane for Page {
             Msg::Loaded(system) => self.system = Some(*system),
             Msg::Blank(choice) => config.set_int("general", "blank-after-seconds", choice.value),
             Msg::LockAfter(choice) => config.set_int("general", "lock-after-seconds", choice.value),
+            Msg::Blur(on) => config.set_bool("general", BLUR, on),
             Msg::Vaults(on) => {
                 if let Some(system) = &mut self.system {
                     system.vaults = Some(on);
@@ -254,7 +276,11 @@ impl Pane for Page {
                 .on_press(Msg::Open(Panel::Power))
                 .build(),
         );
-        let mut page = column![hero, when.build()].spacing(theme::SECTION_GAP);
+        let mut page = column![hero].spacing(theme::SECTION_GAP);
+        if let Some(background) = background_group(&c, config) {
+            page = page.push(background);
+        }
+        page = page.push(when.build());
         if let Some(system) = &self.system {
             let pam = match &system.pam {
                 Some(service) => Row::new(t, c.t(T::Pam))
