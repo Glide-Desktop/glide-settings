@@ -38,6 +38,10 @@ serde_json = "1.0"
 toml = "1"
 zbus = "6"
 
+# Backports the upstream fix for the OpenGL resolve blit being clipped by the scissor test; drop once iced uses a wgpu release that has it.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
 [workspace.lints.rust]
 future-incompatible = "warn"
 nonstandard_style = { level = "deny", priority = -1 }
